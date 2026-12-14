@@ -68,10 +68,11 @@ curl -fsSL https://github.com/zaakirio/RustyFile/releases/latest/download/rustyf
 
 ```bash
 docker run -d \
-  -p 8080:80 \
+  -p 3060:3060 \
   -v /path/to/your/files:/data \
   -v rustyfile_data:/config \
   rustyfile:latest
+# Visit http://localhost:3060
 ```
 
 ### Docker Compose
@@ -81,7 +82,7 @@ services:
   rustyfile:
     image: rustyfile:latest
     ports:
-      - "8080:80"
+      - "3060:3060"
     volumes:
       - ./files:/data
       - rustyfile_data:/config
