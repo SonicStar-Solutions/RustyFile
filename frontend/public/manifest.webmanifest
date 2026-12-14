@@ -1,0 +1,18 @@
+{
+  "name": "RustyFile",
+  "short_name": "RustyFile",
+  "description": "Self-hosted personal file drive",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#090909",
+  "theme_color": "#090909",
+  "icons": [
+    {
+      "src": "/logo.png",
+      "sizes": "any",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
