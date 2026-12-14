@@ -7,7 +7,7 @@
 //! path again after an API mutation already did.
 
 use deadpool_sqlite::Pool;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::params;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 

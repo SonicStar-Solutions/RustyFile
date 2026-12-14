@@ -12,7 +12,8 @@ use base64::Engine;
 use dashmap::DashMap;
 use futures_util::StreamExt;
 use rusqlite::params;
-use tokio::io::AsyncWriteExt;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::api::middleware::auth::require_auth;
@@ -273,6 +274,7 @@ pub(crate) async fn query_offset(
     params(
         ("id" = String, Path, description = "Upload id"),
         ("Upload-Offset" = i64, Header, description = "Byte offset this chunk starts at"),
+        ("Upload-Checksum" = Option<String>, Header, description = "Optional `sha256 <base64 digest>` of this chunk"),
     ),
     request_body(content = String, content_type = "application/offset+octet-stream", description = "Raw chunk bytes"),
     responses(
@@ -280,6 +282,7 @@ pub(crate) async fn query_offset(
         (status = 401, body = crate::api::openapi::ErrorBody),
         (status = 404, body = crate::api::openapi::ErrorBody),
         (status = 409, body = crate::api::openapi::ErrorBody, description = "Offset mismatch"),
+        (status = 460, description = "Checksum mismatch (TUS checksum extension)"),
     )
 )]
 pub(crate) async fn append_chunk(
@@ -304,6 +307,30 @@ pub(crate) async fn append_chunk(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| AppError::BadRequest("Missing or invalid Upload-Offset header".into()))?;
+
+    // Optional TUS checksum extension (sha256 only): the digest covers this
+    // request's chunk, not the whole upload.
+    let expected_checksum: Option<Vec<u8>> = match headers
+        .get("upload-checksum")
+        .and_then(|v| v.to_str().ok())
+    {
+        Some(raw) => {
+            let (algorithm, value) = raw
+                .split_once(' ')
+                .ok_or_else(|| AppError::BadRequest("Invalid Upload-Checksum header".into()))?;
+            if algorithm != "sha256" {
+                return Err(AppError::BadRequest(
+                    "Unsupported checksum algorithm (sha256 only)".into(),
+                ));
+            }
+            Some(
+                STANDARD
+                    .decode(value.trim())
+                    .map_err(|_| AppError::BadRequest("Invalid Upload-Checksum encoding".into()))?,
+            )
+        }
+        None => None,
+    };
 
     // Serialize the offset check, file append, and offset update per upload-id
     // so concurrent PATCHes cannot interleave and corrupt the temp file.
@@ -341,13 +368,19 @@ pub(crate) async fn append_chunk(
     // stays consistent with the DB state.
     let chunk_len = {
         let mut file = tokio::fs::OpenOptions::new()
-            .append(true)
+            .write(true)
             .open(&tmp)
+            .await
+            .map_err(AppError::Io)?;
+        // Seek instead of opening in append mode: a rejected checksum needs
+        // set_len() to roll back, which fails on append-only handles on Windows.
+        file.seek(std::io::SeekFrom::Start(received_bytes as u64))
             .await
             .map_err(AppError::Io)?;
 
         let max_chunk = total_bytes - received_bytes;
         let mut written: i64 = 0;
+        let mut hasher = Sha256::new();
         let mut stream = body.into_data_stream();
         let mut failure: Option<AppError> = None;
 
@@ -370,6 +403,8 @@ pub(crate) async fn append_chunk(
                 break;
             }
 
+            hasher.update(&bytes);
+
             if let Err(e) = file.write_all(&bytes).await {
                 failure = Some(AppError::Io(e));
                 break;
@@ -379,6 +414,15 @@ pub(crate) async fn append_chunk(
         if failure.is_none() {
             if let Err(e) = file.flush().await {
                 failure = Some(AppError::Io(e));
+            }
+        }
+
+        if failure.is_none() {
+            if let Some(expected) = expected_checksum {
+                let digest = hasher.finalize();
+                if digest.as_slice() != expected.as_slice() {
+                    failure = Some(AppError::ChecksumMismatch);
+                }
             }
         }
 

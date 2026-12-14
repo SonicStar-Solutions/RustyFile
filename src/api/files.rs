@@ -1,5 +1,5 @@
 use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware;
 use axum::routing::get;
 use axum::{Json, Router};
@@ -102,6 +102,9 @@ pub(crate) struct FileInfoResponse {
     content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     subtitles: Option<Vec<String>>,
+    /// Validator to send back as `If-Match` on the next write.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -317,6 +320,7 @@ async fn browse_inner(
             entry,
             content,
             subtitles,
+            etag: Some(file_ops::etag(&metadata)),
         };
 
         Ok(Json(
@@ -343,9 +347,13 @@ pub(crate) async fn save_file(
     State(state): State<AppState>,
     Path(user_path): Path<String>,
     Extension(_user): Extension<user_repo::User>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
-) -> Result<(StatusCode, Json<MutationResponse>), AppError> {
+) -> Result<(StatusCode, HeaderMap, Json<MutationResponse>), AppError> {
     let resolved = file_ops::safe_resolve(&state.canonical_root, &user_path)?;
+
+    let existing_metadata = tokio::fs::metadata(&resolved).await.ok();
+    check_preconditions(&headers, existing_metadata.as_ref())?;
 
     // Check blocked file extensions.
     if let Some(name) = resolved.file_name().and_then(|n| n.to_str()) {
@@ -381,8 +389,17 @@ pub(crate) async fn save_file(
         let _ = indexer.upsert(&idx_path).await;
     });
 
+    let written_metadata = tokio::fs::metadata(&resolved).await.map_err(AppError::Io)?;
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(
+        header::ETAG,
+        HeaderValue::from_str(&file_ops::etag(&written_metadata))
+            .expect("etag is a valid header value"),
+    );
+
     Ok((
         StatusCode::OK,
+        response_headers,
         Json(MutationResponse {
             message: format!("File saved: {user_path}"),
         }),
@@ -450,6 +467,49 @@ pub(crate) struct DeleteQuery {
     permanent: Option<bool>,
 }
 
+/// Enforces `If-Match` / `If-None-Match` against the current file entity.
+/// `metadata` is `None` when the path does not exist.
+fn check_preconditions(
+    headers: &HeaderMap,
+    metadata: Option<&std::fs::Metadata>,
+) -> Result<(), AppError> {
+    let current = metadata.map(file_ops::etag);
+
+    if let Some(if_match) = headers.get(header::IF_MATCH).and_then(|v| v.to_str().ok()) {
+        let matched = current
+            .as_deref()
+            .is_some_and(|etag| if_match == "*" || list_matches(if_match, etag));
+        if !matched {
+            return Err(AppError::PreconditionFailed(
+                "If-Match does not match the current file".into(),
+            ));
+        }
+    }
+
+    if let Some(if_none_match) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    {
+        let matched = current
+            .as_deref()
+            .is_some_and(|etag| if_none_match == "*" || list_matches(if_none_match, etag));
+        if matched {
+            return Err(AppError::PreconditionFailed(
+                "If-None-Match matches the current file".into(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Whether any comma-separated entity tag in `header` equals `etag`.
+fn list_matches(header: &str, etag: &str) -> bool {
+    header
+        .split(',')
+        .any(|candidate| candidate.trim() == etag || candidate.trim() == "*")
+}
+
 #[utoipa::path(
     delete,
     path = "/api/fs/{path}",
@@ -470,14 +530,16 @@ pub(crate) async fn remove(
     Path(user_path): Path<String>,
     Query(query): Query<DeleteQuery>,
     Extension(_user): Extension<user_repo::User>,
+    headers: HeaderMap,
 ) -> Result<Json<MutationResponse>, AppError> {
     let resolved = file_ops::safe_resolve(&state.canonical_root, &user_path)?;
 
     // Need is_dir before removal to choose index removal strategy.
-    let is_dir = tokio::fs::metadata(&resolved)
+    let metadata = tokio::fs::metadata(&resolved)
         .await
-        .map(|m| m.is_dir())
-        .unwrap_or(false);
+        .map_err(|_| AppError::NotFound("Path not found".into()))?;
+    check_preconditions(&headers, Some(&metadata))?;
+    let is_dir = metadata.is_dir();
 
     let permanent = query.permanent.unwrap_or(false);
     let message = if permanent {
@@ -533,10 +595,16 @@ pub(crate) async fn rename_item(
     State(state): State<AppState>,
     Path(user_path): Path<String>,
     Extension(_user): Extension<user_repo::User>,
+    headers: HeaderMap,
     Json(body): Json<RenameBody>,
 ) -> Result<Json<MutationResponse>, AppError> {
     let from = file_ops::safe_resolve(&state.canonical_root, &user_path)?;
     let to = file_ops::safe_resolve(&state.canonical_root, &body.destination)?;
+
+    let metadata = tokio::fs::symlink_metadata(&from)
+        .await
+        .map_err(|_| AppError::NotFound("Path not found".into()))?;
+    check_preconditions(&headers, Some(&metadata))?;
 
     file_ops::rename(&from, &to, body.overwrite).await?;
 

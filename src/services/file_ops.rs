@@ -57,6 +57,21 @@ pub(crate) fn relative_path_string(path: &Path) -> String {
         .join("/")
 }
 
+/// Validator for a file entity, derived from size and modification time.
+/// Downloads and writes use the same value so an If-Match from a download or
+/// file-info response works on the next save.
+pub(crate) fn etag(metadata: &std::fs::Metadata) -> String {
+    let modified = metadata
+        .modified()
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&metadata.len().to_le_bytes());
+    hasher.update(&modified.as_nanos().to_le_bytes());
+    format!("\"{}\"", &hasher.finalize().to_hex()[..32])
+}
+
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct FileEntry {
     pub name: String,

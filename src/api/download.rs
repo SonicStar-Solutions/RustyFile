@@ -152,12 +152,7 @@ pub(crate) async fn stream_file_response(
         .into();
     let last_modified = modified.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
 
-    let etag = {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&file_size.to_le_bytes());
-        hasher.update(&modified.timestamp().to_le_bytes());
-        format!("\"{}\"", &hasher.finalize().to_hex()[..32])
-    };
+    let etag = file_ops::etag(&metadata);
 
     if let Some(if_none_match) = headers
         .get(header::IF_NONE_MATCH)
