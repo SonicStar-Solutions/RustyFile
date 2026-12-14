@@ -222,6 +222,13 @@ async fn main() -> anyhow::Result<()> {
         shutdown_token.clone(),
     );
 
+    // Delta-sync change journal retention.
+    rustyfile::services::change_log::spawn_cleanup_task(
+        state.db.clone(),
+        state.config.changes_retention_days,
+        shutdown_token.clone(),
+    );
+
     // HLS segment cleanup (every 30 min, removes dirs older than 2h).
     {
         let hls_dir = state.transcoder.segment_dir().to_path_buf();

@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::api::middleware::auth::require_auth;
 use crate::error::AppError;
+use crate::services::change_log::{self, ChangeKind};
 use crate::services::file_ops;
 use crate::services::search_index::SearchIndex;
 use crate::state::AppState;
@@ -454,6 +455,9 @@ pub(crate) async fn append_chunk(
             .map(|component| component.to_string_lossy())
             .collect::<Vec<_>>()
             .join("/");
+
+        change_log::record_best_effort(&state.db, &idx_path, ChangeKind::Modified, None).await;
+
         tokio::spawn(async move {
             let _ = indexer.upsert(&idx_path).await;
         });

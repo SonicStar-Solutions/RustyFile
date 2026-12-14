@@ -141,6 +141,15 @@ pub async fn run_migrations(pool: &Pool) -> anyhow::Result<()> {
             )?;
         }
 
+        if current_version < 8 {
+            tracing::info!("Applying migration V8: change journal");
+            conn.execute_batch(include_str!("../../migrations/V8__changes.sql"))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', 8)",
+                [],
+            )?;
+        }
+
         Ok::<_, rusqlite::Error>(())
     })
     .await

@@ -16,7 +16,8 @@ use utoipa::{Modify, OpenApi};
 
 use crate::api::middleware::auth::require_auth;
 use crate::api::{
-    archive, auth, download, events, files, health, hls, search, setup, thumbs, tokens, tus,
+    archive, auth, changes, download, events, files, health, hls, search, setup, thumbs, tokens,
+    tus,
 };
 use crate::services::file_ops;
 use crate::services::search_index::{FileType, SearchHit, SearchResults, SearchScope};
@@ -72,6 +73,7 @@ impl Modify for SecurityAddon {
         files::remove,
         files::rename_item,
         search::search,
+        changes::list_changes,
         download::download,
         tus::tus_options,
         tus::create_upload,
@@ -115,6 +117,8 @@ impl Modify for SecurityAddon {
         archive::DownloadBody,
         archive::ExtractBody,
         archive::ExtractResponse,
+        changes::ChangesResponse,
+        crate::services::change_log::Change,
     )),
     modifiers(&SecurityAddon),
     tags(

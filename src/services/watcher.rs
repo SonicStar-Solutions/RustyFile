@@ -8,6 +8,7 @@ use notify_debouncer_full::new_debouncer;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
+use crate::services::change_log::{self, ChangeKind};
 use crate::services::search_index::SearchIndex;
 use crate::state::AppState;
 
@@ -50,6 +51,7 @@ pub fn spawn(state: &AppState, shutdown: CancellationToken) {
     let watch_root = state.canonical_root.clone();
     let search_indexer = state.search_indexer.clone();
     let fs_events = state.fs_events.clone();
+    let change_db = state.db.clone();
 
     let (tx, mut rx) = tokio::sync::mpsc::channel(256);
 
@@ -75,6 +77,8 @@ pub fn spawn(state: &AppState, shutdown: CancellationToken) {
                     // Root-relative parent dirs changed in this batch,
                     // deduplicated so bursts produce one event per dir.
                     let mut changed_dirs: HashSet<String> = HashSet::new();
+                    // Paths touched in this batch, for the change journal.
+                    let mut changed_paths: HashSet<String> = HashSet::new();
                     for event in events {
                         for path in &event.paths {
                             if let Some(parent) = path.parent() {
@@ -86,6 +90,15 @@ pub fn spawn(state: &AppState, shutdown: CancellationToken) {
                             }
                             if let Ok(rel) = path.strip_prefix(&*watch_root) {
                                 let rel_str = event_path(rel);
+                                // Atomic writes stage through temp files; they
+                                // must not leak into the sync journal.
+                                let is_temp = path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().starts_with(".rustyfile_tmp_"))
+                                    .unwrap_or(false);
+                                if !is_temp {
+                                    changed_paths.insert(rel_str.clone());
+                                }
                                 if path.exists() {
                                     let _ = search_indexer.upsert(&rel_str).await;
                                 } else {
@@ -97,6 +110,14 @@ pub fn spawn(state: &AppState, shutdown: CancellationToken) {
                     for dir in changed_dirs {
                         // Errors just mean no SSE subscribers are connected.
                         let _ = fs_events.send(FsEvent::DirChanged { path: dir });
+                    }
+                    for rel in changed_paths {
+                        let kind = if watch_root.join(&rel).exists() {
+                            ChangeKind::Modified
+                        } else {
+                            ChangeKind::Deleted
+                        };
+                        change_log::record_best_effort(&change_db, &rel, kind, None).await;
                     }
                 }
                 _ = shutdown.cancelled() => {

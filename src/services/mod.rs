@@ -1,5 +1,6 @@
 pub mod archive;
 pub mod cache;
+pub mod change_log;
 pub mod file_ops;
 pub mod search_index;
 pub mod thumbnail;

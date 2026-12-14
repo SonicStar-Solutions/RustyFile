@@ -9,6 +9,7 @@ use crate::api::middleware::auth::require_auth;
 use crate::db::user_repo;
 use crate::error::AppError;
 use crate::services::file_ops;
+use crate::services::change_log::{self, ChangeKind};
 use crate::services::search_index::SearchIndex;
 use crate::state::AppState;
 
@@ -358,6 +359,8 @@ pub(crate) async fn save_file(
         state.dir_cache.invalidate(&key).await;
     }
 
+    change_log::record_best_effort(&state.db, &user_path, ChangeKind::Modified, None).await;
+
     let indexer = state.search_indexer.clone();
     let idx_path = user_path.clone();
     tokio::spawn(async move {
@@ -410,6 +413,8 @@ pub(crate) async fn create(
         state.dir_cache.invalidate(&key).await;
     }
 
+    change_log::record_best_effort(&state.db, &user_path, ChangeKind::Created, None).await;
+
     let indexer = state.search_indexer.clone();
     let idx_path = user_path.clone();
     tokio::spawn(async move {
@@ -455,6 +460,8 @@ pub(crate) async fn remove(
         let key = parent.to_string_lossy().into_owned();
         state.dir_cache.invalidate(&key).await;
     }
+
+    change_log::record_best_effort(&state.db, &user_path, ChangeKind::Deleted, None).await;
 
     let indexer = state.search_indexer.clone();
     let idx_path = user_path.clone();
@@ -505,6 +512,14 @@ pub(crate) async fn rename_item(
         let key = parent.to_string_lossy().into_owned();
         state.dir_cache.invalidate(&key).await;
     }
+
+    change_log::record_best_effort(
+        &state.db,
+        &body.destination,
+        ChangeKind::Renamed,
+        Some(&user_path),
+    )
+    .await;
 
     let indexer = state.search_indexer.clone();
     let old_path = user_path.clone();

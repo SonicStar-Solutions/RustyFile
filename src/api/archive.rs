@@ -21,6 +21,7 @@ use crate::api::middleware::auth::require_auth;
 use crate::db::user_repo;
 use crate::error::AppError;
 use crate::services::archive::{self, dedupe_entry_name, ArchiveFormat, ZipSource};
+use crate::services::change_log::{self, ChangeKind};
 use crate::services::file_ops;
 use crate::state::AppState;
 
@@ -328,6 +329,8 @@ pub(crate) async fn extract(
     }
 
     let indexer = state.search_indexer.clone();
+    change_log::record_best_effort(&state.db, &dest_rel, ChangeKind::Modified, None).await;
+
     let idx_path = dest_rel.clone();
     tokio::spawn(async move {
         use crate::services::SearchIndex;

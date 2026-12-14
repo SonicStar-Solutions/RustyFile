@@ -50,6 +50,7 @@ impl TestApp {
             blocked_upload_extensions: ".php,.exe".into(),
             api_rate_limit: 120,
             api_token_expiry_days: 0,
+            changes_retention_days: 30,
         };
 
         let pool = create_pool(&config).expect("Failed to create pool");

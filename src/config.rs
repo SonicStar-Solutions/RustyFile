@@ -85,6 +85,10 @@ struct CliArgs {
     /// Default lifetime in days for newly created API tokens (0 = never expires)
     #[arg(long, env = "RUSTYFILE_API_TOKEN_EXPIRY_DAYS")]
     api_token_expiry_days: Option<u64>,
+
+    /// Days to keep the delta-sync change journal (0 = keep forever)
+    #[arg(long, env = "RUSTYFILE_CHANGES_RETENTION_DAYS")]
+    changes_retention_days: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,6 +156,10 @@ pub struct AppConfig {
     /// Default lifetime in days for newly created API tokens (0 = never expires)
     #[serde(default = "default_api_token_expiry_days")]
     pub api_token_expiry_days: u64,
+
+    /// Days to keep the delta-sync change journal (0 = keep forever)
+    #[serde(default = "default_changes_retention_days")]
+    pub changes_retention_days: u64,
 }
 
 // ── Default value constants (single source of truth) ──────────────────────────
@@ -176,6 +184,7 @@ const DEFAULT_BLOCKED_UPLOAD_EXTENSIONS: &str =
     ".php,.phtml,.php5,.sh,.bash,.cgi,.pl,.py,.rb,.exe,.bat,.cmd,.ps1,.msi,.dll,.so,.com,.scr,.vbs,.vbe,.wsf,.wsh,.jar";
 const DEFAULT_API_RATE_LIMIT: u32 = 60;
 const DEFAULT_API_TOKEN_EXPIRY_DAYS: u64 = 0;
+const DEFAULT_CHANGES_RETENTION_DAYS: u64 = 30;
 
 fn default_host() -> String {
     DEFAULT_HOST.into()
@@ -237,6 +246,9 @@ fn default_api_rate_limit() -> u32 {
 fn default_api_token_expiry_days() -> u64 {
     DEFAULT_API_TOKEN_EXPIRY_DAYS
 }
+fn default_changes_retention_days() -> u64 {
+    DEFAULT_CHANGES_RETENTION_DAYS
+}
 
 impl Default for AppConfig {
     fn default() -> Self {
@@ -261,6 +273,7 @@ impl Default for AppConfig {
             blocked_upload_extensions: DEFAULT_BLOCKED_UPLOAD_EXTENSIONS.into(),
             api_rate_limit: DEFAULT_API_RATE_LIMIT,
             api_token_expiry_days: DEFAULT_API_TOKEN_EXPIRY_DAYS,
+            changes_retention_days: DEFAULT_CHANGES_RETENTION_DAYS,
         }
     }
 }
@@ -308,6 +321,7 @@ impl AppConfig {
             blocked_upload_extensions,
             api_rate_limit,
             api_token_expiry_days,
+            changes_retention_days,
         );
 
         let config: Self = figment.extract()?;
