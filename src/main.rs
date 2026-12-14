@@ -55,6 +55,8 @@ async fn main() -> anyhow::Result<()> {
     tokio::fs::create_dir_all(&config.data_dir).await?;
     let tus_upload_dir = std::path::PathBuf::from(&config.cache_dir).join("uploads");
     tokio::fs::create_dir_all(&tus_upload_dir).await?;
+    let trash_dir = std::path::PathBuf::from(&config.data_dir).join("trash");
+    tokio::fs::create_dir_all(&trash_dir).await?;
     tracing::info!(root = %config.root, data_dir = %config.data_dir, cache_dir = %config.cache_dir, "Directories ensured");
 
     let cleanup_root = config.root.clone();
@@ -226,6 +228,14 @@ async fn main() -> anyhow::Result<()> {
     rustyfile::services::change_log::spawn_cleanup_task(
         state.db.clone(),
         state.config.changes_retention_days,
+        shutdown_token.clone(),
+    );
+
+    // Trash retention.
+    rustyfile::services::trash::spawn_cleanup_task(
+        state.db.clone(),
+        state.config.data_dir.clone(),
+        state.config.trash_retention_days,
         shutdown_token.clone(),
     );
 

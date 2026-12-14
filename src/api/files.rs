@@ -429,14 +429,24 @@ pub(crate) async fn create(
     ))
 }
 
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct DeleteQuery {
+    /// Skip the trash and delete irreversibly.
+    permanent: Option<bool>,
+}
+
 #[utoipa::path(
     delete,
     path = "/api/fs/{path}",
     tag = "files",
     security(("bearer_auth" = [])),
-    params(("path" = String, Path, description = "File or directory to delete")),
+    params(
+        ("path" = String, Path, description = "File or directory to delete"),
+        DeleteQuery
+    ),
     responses(
-        (status = 200, body = MutationResponse),
+        (status = 200, body = MutationResponse, description = "Moved to trash, or permanently deleted with `permanent=true`"),
         (status = 401, body = crate::api::openapi::ErrorBody),
         (status = 404, body = crate::api::openapi::ErrorBody),
     )
@@ -444,17 +454,31 @@ pub(crate) async fn create(
 pub(crate) async fn remove(
     State(state): State<AppState>,
     Path(user_path): Path<String>,
+    Query(query): Query<DeleteQuery>,
     Extension(_user): Extension<user_repo::User>,
 ) -> Result<Json<MutationResponse>, AppError> {
     let resolved = file_ops::safe_resolve(&state.canonical_root, &user_path)?;
 
-    // Need is_dir before delete to choose index removal strategy.
+    // Need is_dir before removal to choose index removal strategy.
     let is_dir = tokio::fs::metadata(&resolved)
         .await
         .map(|m| m.is_dir())
         .unwrap_or(false);
 
-    file_ops::delete(&state.canonical_root, &resolved).await?;
+    let permanent = query.permanent.unwrap_or(false);
+    let message = if permanent {
+        file_ops::delete(&state.canonical_root, &resolved).await?;
+        format!("Deleted: {user_path}")
+    } else {
+        crate::services::trash::move_to_trash(
+            &state.db,
+            &state.config.data_dir,
+            &resolved,
+            &user_path,
+        )
+        .await?;
+        format!("Moved to trash: {user_path}")
+    };
 
     if let Some(parent) = resolved.parent() {
         let key = parent.to_string_lossy().into_owned();
@@ -473,9 +497,7 @@ pub(crate) async fn remove(
         }
     });
 
-    Ok(Json(MutationResponse {
-        message: format!("Deleted: {user_path}"),
-    }))
+    Ok(Json(MutationResponse { message }))
 }
 
 #[utoipa::path(

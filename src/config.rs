@@ -89,6 +89,10 @@ struct CliArgs {
     /// Days to keep the delta-sync change journal (0 = keep forever)
     #[arg(long, env = "RUSTYFILE_CHANGES_RETENTION_DAYS")]
     changes_retention_days: Option<u64>,
+
+    /// Days to keep items in the trash before permanent deletion (0 = keep forever)
+    #[arg(long, env = "RUSTYFILE_TRASH_RETENTION_DAYS")]
+    trash_retention_days: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,6 +164,10 @@ pub struct AppConfig {
     /// Days to keep the delta-sync change journal (0 = keep forever)
     #[serde(default = "default_changes_retention_days")]
     pub changes_retention_days: u64,
+
+    /// Days to keep items in the trash before permanent deletion (0 = keep forever)
+    #[serde(default = "default_trash_retention_days")]
+    pub trash_retention_days: u64,
 }
 
 // ── Default value constants (single source of truth) ──────────────────────────
@@ -185,6 +193,7 @@ const DEFAULT_BLOCKED_UPLOAD_EXTENSIONS: &str =
 const DEFAULT_API_RATE_LIMIT: u32 = 60;
 const DEFAULT_API_TOKEN_EXPIRY_DAYS: u64 = 0;
 const DEFAULT_CHANGES_RETENTION_DAYS: u64 = 30;
+const DEFAULT_TRASH_RETENTION_DAYS: u64 = 30;
 
 fn default_host() -> String {
     DEFAULT_HOST.into()
@@ -249,6 +258,9 @@ fn default_api_token_expiry_days() -> u64 {
 fn default_changes_retention_days() -> u64 {
     DEFAULT_CHANGES_RETENTION_DAYS
 }
+fn default_trash_retention_days() -> u64 {
+    DEFAULT_TRASH_RETENTION_DAYS
+}
 
 impl Default for AppConfig {
     fn default() -> Self {
@@ -274,6 +286,7 @@ impl Default for AppConfig {
             api_rate_limit: DEFAULT_API_RATE_LIMIT,
             api_token_expiry_days: DEFAULT_API_TOKEN_EXPIRY_DAYS,
             changes_retention_days: DEFAULT_CHANGES_RETENTION_DAYS,
+            trash_retention_days: DEFAULT_TRASH_RETENTION_DAYS,
         }
     }
 }
@@ -322,6 +335,7 @@ impl AppConfig {
             api_rate_limit,
             api_token_expiry_days,
             changes_retention_days,
+            trash_retention_days,
         );
 
         let config: Self = figment.extract()?;

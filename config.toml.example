@@ -26,6 +26,9 @@ api_token_expiry_days = 0
 # Days to keep the delta-sync change journal (0 = keep forever).
 changes_retention_days = 30
 
+# Days to keep trashed items before permanent deletion (0 = keep forever).
+trash_retention_days = 30
+
 # Setup wizard timeout (minutes)
 setup_timeout_minutes = 5
 

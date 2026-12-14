@@ -1,0 +1,135 @@
+//! Trash management: list, restore and permanently delete soft-deleted items.
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::middleware;
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+
+use crate::api::middleware::auth::require_auth;
+use crate::db::trash_repo::{self, TrashEntry};
+use crate::error::AppError;
+use crate::services::change_log::{self, ChangeKind};
+use crate::services::search_index::SearchIndex;
+use crate::services::trash;
+use crate::state::AppState;
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub(crate) struct TrashListResponse {
+    entries: Vec<TrashEntry>,
+}
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct RestoreQuery {
+    /// Restore under a suffixed name when the original path is occupied.
+    rename: Option<bool>,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub(crate) struct RestoreResponse {
+    path: String,
+    message: String,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/trash",
+    tag = "files",
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, body = TrashListResponse),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn list_trash(
+    State(state): State<AppState>,
+) -> Result<Json<TrashListResponse>, AppError> {
+    let entries = trash_repo::list(&state.db).await?;
+    Ok(Json(TrashListResponse { entries }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/trash/{id}/restore",
+    tag = "files",
+    security(("bearer_auth" = [])),
+    params(
+        ("id" = i64, Path, description = "Trash entry id"),
+        RestoreQuery
+    ),
+    responses(
+        (status = 200, body = RestoreResponse),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 404, body = crate::api::openapi::ErrorBody),
+        (status = 409, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn restore_entry(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(query): Query<RestoreQuery>,
+) -> Result<Json<RestoreResponse>, AppError> {
+    let entry = trash_repo::find(&state.db, id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Trash entry not found".into()))?;
+
+    let path = trash::restore(
+        &state.db,
+        &state.config.data_dir,
+        &state.canonical_root,
+        id,
+        query.rename.unwrap_or(false),
+    )
+    .await?;
+
+    // A restored file can be indexed directly; a restored directory may hold
+    // many files, so rebuild the index in the background.
+    let indexer = state.search_indexer.clone();
+    if entry.is_dir {
+        tokio::spawn(async move {
+            let _ = indexer.full_reindex().await;
+        });
+    } else {
+        let idx_path = path.clone();
+        tokio::spawn(async move {
+            let _ = indexer.upsert(&idx_path).await;
+        });
+    }
+
+    change_log::record_best_effort(&state.db, &path, ChangeKind::Created, None).await;
+
+    Ok(Json(RestoreResponse {
+        message: format!("Restored to {path}"),
+        path,
+    }))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/trash/{id}",
+    tag = "files",
+    security(("bearer_auth" = [])),
+    params(("id" = i64, Path, description = "Trash entry id")),
+    responses(
+        (status = 204, description = "Permanently deleted"),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 404, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn purge_entry(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, AppError> {
+    trash::purge(&state.db, &state.config.data_dir, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub fn routes(state: AppState) -> Router<AppState> {
+    Router::new()
+        .route("/", get(list_trash))
+        .route("/{id}", delete(purge_entry))
+        .route("/{id}/restore", post(restore_entry))
+        .route_layer(middleware::from_fn_with_state(state, require_auth))
+}

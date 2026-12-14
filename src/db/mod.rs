@@ -1,4 +1,5 @@
 pub mod token_repo;
+pub mod trash_repo;
 pub mod user_repo;
 
 use deadpool_sqlite::{Config, Pool, PoolConfig, Runtime};
@@ -146,6 +147,15 @@ pub async fn run_migrations(pool: &Pool) -> anyhow::Result<()> {
             conn.execute_batch(include_str!("../../migrations/V8__changes.sql"))?;
             conn.execute(
                 "INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', 8)",
+                [],
+            )?;
+        }
+
+        if current_version < 9 {
+            tracing::info!("Applying migration V9: trash");
+            conn.execute_batch(include_str!("../../migrations/V9__trash.sql"))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', 9)",
                 [],
             )?;
         }

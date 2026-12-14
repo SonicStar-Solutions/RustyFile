@@ -5,6 +5,7 @@ pub mod file_ops;
 pub mod search_index;
 pub mod thumbnail;
 pub mod transcoder;
+pub mod trash;
 pub mod watcher;
 
 pub use search_index::SearchIndex;
