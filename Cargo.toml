@@ -48,6 +48,7 @@ zip = { version = "4.2.0", default-features = false, features = ["deflate"] }
 flate2 = "1.1.9"
 tar = "0.4.46"
 sha2 = "0.10"
+hmac = "0.12"
 totp-rs = { version = "5", features = ["gen_secret", "otpauth"] }
 utoipa = { version = "5", features = ["axum_extras", "chrono"] }
 pdf-extract = "0.12.1"

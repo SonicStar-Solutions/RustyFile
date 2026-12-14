@@ -7,6 +7,7 @@ pub mod favorites;
 pub mod files;
 pub mod health;
 pub mod hls;
+pub mod media;
 pub mod middleware;
 pub mod openapi;
 pub mod search;
@@ -112,6 +113,7 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/changes", changes::routes(state.clone()))
         .nest("/trash", trash::routes(state.clone()))
         .nest("/versions", versions::routes(state.clone()))
+        .nest("/media", media::routes(state.clone()))
         .nest("/favorites", favorites::favorite_routes(state.clone()))
         .nest("/recent", favorites::recent_routes(state.clone()))
         .nest("/system", system::routes(state.clone()))
@@ -124,7 +126,7 @@ pub fn build_router(state: AppState) -> Router {
         ));
 
     // Download routes set their own Cache-Control, so they're layered separately.
-    let download_routes = Router::new().nest("/fs/download", download::routes(state.clone()));
+    let download_routes = Router::new().nest("/fs/download", download::routes());
 
     let tus_routes = Router::new()
         .nest("/tus", tus::routes(state.clone()))
@@ -137,12 +139,13 @@ pub fn build_router(state: AppState) -> Router {
             middleware::rate_limit::api_rate_limit,
         ));
 
-    let hls_routes = Router::new()
-        .nest("/hls", hls::routes(state.clone()))
-        .route_layer(axum_mw::from_fn_with_state(
-            state.clone(),
-            middleware::rate_limit::api_rate_limit,
-        ));
+    let hls_routes =
+        Router::new()
+            .nest("/hls", hls::routes())
+            .route_layer(axum_mw::from_fn_with_state(
+                state.clone(),
+                middleware::rate_limit::api_rate_limit,
+            ));
 
     let cors = build_cors_layer(&state.config.cors_origins);
 

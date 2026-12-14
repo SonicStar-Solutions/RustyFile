@@ -1,16 +1,15 @@
-use axum::extract::{Extension, Path, Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, Response, StatusCode};
-use axum::middleware;
 use axum::routing::get;
 use axum::{body::Body, Router};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
-use crate::api::middleware::auth::require_auth;
-use crate::db::user_repo;
+use crate::api::middleware::auth::{authorize_media_request, SignedMediaParams};
 use crate::error::AppError;
 use crate::services::file_ops;
+use crate::services::media_sign::normalize_media_path;
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
@@ -18,6 +17,10 @@ use crate::state::AppState;
 pub(crate) struct DownloadQuery {
     /// Serve the file inline (preview) instead of as an attachment.
     inline: Option<bool>,
+    /// Expiry timestamp of a signed media URL.
+    exp: Option<u64>,
+    /// Hex signature of a signed media URL.
+    sig: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -121,9 +124,19 @@ pub(crate) async fn download(
     Path(user_path): Path<String>,
     Query(query): Query<DownloadQuery>,
     headers: HeaderMap,
-    Extension(_user): Extension<user_repo::User>,
 ) -> Result<Response<Body>, AppError> {
-    let resolved = file_ops::safe_resolve(&state.canonical_root, &user_path)?;
+    let canonical_path = normalize_media_path(&user_path);
+    let signed = match (query.exp, query.sig.as_deref()) {
+        (Some(exp), Some(sig)) => Some(SignedMediaParams {
+            path: canonical_path,
+            exp,
+            sig,
+        }),
+        _ => None,
+    };
+    authorize_media_request(&state, &headers, signed.as_ref()).await?;
+
+    let resolved = file_ops::safe_resolve(&state.canonical_root, canonical_path)?;
     stream_file_response(resolved, &headers, query.inline.unwrap_or(false)).await
 }
 
@@ -302,10 +315,8 @@ async fn serve_partial(
         .body(body)?)
 }
 
-pub fn routes(state: AppState) -> Router<AppState> {
-    Router::new()
-        .route("/{*path}", get(download))
-        .route_layer(middleware::from_fn_with_state(state, require_auth))
+pub fn routes() -> Router<AppState> {
+    Router::new().route("/{*path}", get(download))
 }
 
 #[cfg(test)]

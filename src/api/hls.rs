@@ -1,26 +1,40 @@
-use axum::extract::{Extension, Path, State};
-use axum::http::{header, Response, StatusCode};
-use axum::middleware;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, Response, StatusCode};
 use axum::routing::get;
 use axum::{body::Body, Router};
+use serde::Deserialize;
 use tokio_util::io::ReaderStream;
 
-use crate::api::middleware::auth::require_auth;
-use crate::db::user_repo;
+use crate::api::middleware::auth::{authorize_media_request, MediaAuth, SignedMediaParams};
 use crate::error::AppError;
 use crate::services::file_ops;
+use crate::services::media_sign::{normalize_media_path, rewrite_playlist_segments};
 use crate::services::transcoder::VideoTranscoder;
 use crate::state::AppState;
 
 /// Segments are immutable for a given source, so clients may cache for a day.
 const SEGMENT_CACHE_CONTROL: &str = "public, max-age=86400, immutable";
 
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct HlsMediaQuery {
+    /// Root-relative source path covered by the signed URL.
+    path: Option<String>,
+    /// Expiry timestamp of a signed media URL.
+    exp: Option<u64>,
+    /// Hex signature of a signed media URL.
+    sig: Option<String>,
+}
+
 #[utoipa::path(
     get,
     path = "/api/hls/playlist/{path}",
     tag = "media",
     security(("bearer_auth" = [])),
-    params(("path" = String, Path, description = "Video path relative to the storage root")),
+    params(
+        ("path" = String, Path, description = "Video path relative to the storage root"),
+        HlsMediaQuery
+    ),
     responses(
         (status = 200, description = "HLS playlist (M3U8)", content_type = "application/vnd.apple.mpegurl"),
         (status = 400, body = crate::api::openapi::ErrorBody),
@@ -31,9 +45,24 @@ const SEGMENT_CACHE_CONTROL: &str = "public, max-age=86400, immutable";
 pub(crate) async fn playlist(
     State(state): State<AppState>,
     Path(user_path): Path<String>,
-    Extension(_user): Extension<user_repo::User>,
+    Query(query): Query<HlsMediaQuery>,
+    headers: HeaderMap,
 ) -> Result<Response<Body>, AppError> {
-    let resolved = file_ops::safe_resolve(&state.canonical_root, &user_path)?;
+    let source_path = normalize_media_path(&user_path);
+    let signed = match (query.exp, query.sig.as_deref()) {
+        (Some(exp), Some(sig)) => {
+            let claimed = normalize_media_path(query.path.as_deref().unwrap_or(source_path));
+            (claimed == source_path).then_some(SignedMediaParams {
+                path: claimed,
+                exp,
+                sig,
+            })
+        }
+        _ => None,
+    };
+    let auth = authorize_media_request(&state, &headers, signed.as_ref()).await?;
+
+    let resolved = file_ops::safe_resolve(&state.canonical_root, source_path)?;
 
     let meta = tokio::fs::metadata(&resolved)
         .await
@@ -55,6 +84,12 @@ pub(crate) async fn playlist(
         .await;
 
     let m3u8 = state.transcoder.playlist(&resolved, &source_key).await?;
+    let m3u8 = match (auth, signed) {
+        (MediaAuth::SignedUrl, Some(signed)) => {
+            rewrite_playlist_segments(&m3u8, source_path, signed.exp, signed.sig)
+        }
+        _ => m3u8,
+    };
 
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -71,6 +106,7 @@ pub(crate) async fn playlist(
     params(
         ("source_key" = String, Path, description = "Source key from the playlist URL"),
         ("index" = u64, Path, description = "Segment index"),
+        HlsMediaQuery
     ),
     responses(
         (status = 200, description = "MPEG-TS segment", content_type = "video/mp2t"),
@@ -81,8 +117,16 @@ pub(crate) async fn playlist(
 pub(crate) async fn segment(
     State(state): State<AppState>,
     Path((source_key, index_raw)): Path<(String, String)>,
-    Extension(_user): Extension<user_repo::User>,
+    Query(query): Query<HlsMediaQuery>,
+    headers: HeaderMap,
 ) -> Result<Response<Body>, AppError> {
+    let signed_path = query.path.as_deref().map(normalize_media_path);
+    let signed = match (signed_path, query.exp, query.sig.as_deref()) {
+        (Some(path), Some(exp), Some(sig)) => Some(SignedMediaParams { path, exp, sig }),
+        _ => None,
+    };
+    authorize_media_request(&state, &headers, signed.as_ref()).await?;
+
     let index_str = index_raw.strip_suffix(".ts").unwrap_or(&index_raw);
 
     let segment_index: u32 = index_str
@@ -115,9 +159,8 @@ pub(crate) async fn segment(
         .body(body)?)
 }
 
-pub fn routes(state: AppState) -> Router<AppState> {
+pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/playlist/{*path}", get(playlist))
         .route("/segment/{source_key}/{index}", get(segment))
-        .route_layer(middleware::from_fn_with_state(state, require_auth))
 }
