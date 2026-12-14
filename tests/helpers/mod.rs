@@ -91,7 +91,7 @@ impl TestApp {
         let thumb_cache_dir = data_dir.path().join("cache").join("thumbs");
         std::fs::create_dir_all(&thumb_cache_dir).expect("Failed to create thumb cache dir");
         let thumb_worker =
-            rustyfile::services::thumbnail::ThumbWorker::new(2, thumb_cache_dir, 300);
+            rustyfile::services::thumbnail::ThumbWorker::new(2, thumb_cache_dir, 512);
 
         let hls_dir = data_dir.path().join("cache").join("hls");
         std::fs::create_dir_all(&hls_dir).expect("Failed to create HLS cache dir");

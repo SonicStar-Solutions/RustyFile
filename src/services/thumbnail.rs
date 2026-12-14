@@ -13,7 +13,9 @@ const MAX_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 
 #[async_trait::async_trait]
 pub trait ThumbnailGenerator: Send + Sync {
-    async fn get_or_generate(&self, source: &Path) -> Result<PathBuf, ThumbnailError>;
+    /// Generates (or reuses) a thumbnail whose longest edge is at most
+    /// `max_dim` pixels.
+    async fn get_or_generate(&self, source: &Path, max_dim: u32) -> Result<PathBuf, ThumbnailError>;
 }
 
 #[derive(Clone)]
@@ -60,9 +62,10 @@ impl ThumbWorker {
 
 #[async_trait::async_trait]
 impl ThumbnailGenerator for ThumbWorker {
-    async fn get_or_generate(&self, source: &Path) -> Result<PathBuf, ThumbnailError> {
+    async fn get_or_generate(&self, source: &Path, max_dim: u32) -> Result<PathBuf, ThumbnailError> {
+        let max_dim = max_dim.clamp(1, self.max_dimension);
         let cache_key = self.cache_key(source).await?;
-        let cached_path = self.cache_dir.join(format!("{cache_key}.jpg"));
+        let cached_path = self.cache_dir.join(format!("{cache_key}_{max_dim}.jpg"));
 
         if tokio::fs::try_exists(&cached_path).await.unwrap_or(false) {
             return Ok(cached_path);
@@ -80,7 +83,6 @@ impl ThumbnailGenerator for ThumbWorker {
         }
 
         let source = source.to_path_buf();
-        let max_dim = self.max_dimension;
         let out_path = cached_path.clone();
 
         tokio::task::spawn_blocking(move || generate_image_thumbnail(&source, &out_path, max_dim))

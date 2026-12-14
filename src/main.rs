@@ -26,7 +26,7 @@ const DIR_CACHE_TTL_SECS: u64 = 30;
 /// Max concurrent thumbnail generations.
 const THUMB_WORKER_CONCURRENCY: usize = 4;
 /// Max thumbnail dimension in pixels.
-const THUMB_MAX_DIMENSION: u32 = 300;
+const THUMB_MAX_DIMENSION: u32 = 512;
 
 /// Max concurrent ffmpeg transcodes.
 const TRANSCODER_CONCURRENCY: usize = 2;
