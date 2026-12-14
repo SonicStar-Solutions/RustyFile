@@ -152,7 +152,10 @@ async fn recent_lists_latest_event_per_path() {
         .unwrap();
 
     let entries = recent(&app, &token, "").await;
-    let paths: Vec<&str> = entries.iter().map(|e| e["path"].as_str().unwrap()).collect();
+    let paths: Vec<&str> = entries
+        .iter()
+        .map(|e| e["path"].as_str().unwrap())
+        .collect();
     assert_eq!(paths, vec!["a.txt", "b.txt"]);
 
     // Deleting b.txt removes it from the feed.

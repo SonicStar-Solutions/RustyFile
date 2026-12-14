@@ -28,7 +28,9 @@ pub async fn move_to_trash(
     rel_path: &str,
 ) -> Result<TrashEntry, AppError> {
     let dir = trash_dir(data_dir);
-    tokio::fs::create_dir_all(&dir).await.map_err(AppError::Io)?;
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(AppError::Io)?;
 
     let metadata = tokio::fs::symlink_metadata(resolved)
         .await
@@ -76,9 +78,7 @@ pub async fn restore(
     if tokio::fs::symlink_metadata(&source).await.is_err() {
         // Dangling row: payload was removed behind our back.
         trash_repo::delete(pool, id).await?;
-        return Err(AppError::NotFound(
-            "Trashed item is missing on disk".into(),
-        ));
+        return Err(AppError::NotFound("Trashed item is missing on disk".into()));
     }
 
     let original = file_ops::safe_resolve(canonical_root, &entry.original_path)?;
@@ -95,7 +95,9 @@ pub async fn restore(
     };
 
     if let Some(parent) = target.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(AppError::Io)?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(AppError::Io)?;
     }
 
     move_path(&source, &target).await?;
@@ -120,11 +122,7 @@ pub async fn purge(pool: &Pool, data_dir: &str, id: i64) -> Result<(), AppError>
 }
 
 /// Permanently deletes entries trashed before `cutoff_ts`. Returns the count.
-pub async fn purge_expired(
-    pool: &Pool,
-    data_dir: &str,
-    cutoff_ts: i64,
-) -> Result<usize, AppError> {
+pub async fn purge_expired(pool: &Pool, data_dir: &str, cutoff_ts: i64) -> Result<usize, AppError> {
     let entries = trash_repo::list_older_than(pool, cutoff_ts).await?;
     let mut purged = 0;
 
@@ -256,9 +254,6 @@ mod tests {
 
     #[test]
     fn trash_dir_lives_under_the_data_dir() {
-        assert_eq!(
-            trash_dir("C:/data"),
-            Path::new("C:/data").join("trash"),
-        );
+        assert_eq!(trash_dir("C:/data"), Path::new("C:/data").join("trash"),);
     }
 }

@@ -114,7 +114,11 @@ impl FileEntry {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
 
-        let rel_path = relative_path_string(entry_path.strip_prefix(canonical_root).unwrap_or(entry_path));
+        let rel_path = relative_path_string(
+            entry_path
+                .strip_prefix(canonical_root)
+                .unwrap_or(entry_path),
+        );
 
         let extension = if is_dir {
             None
@@ -235,7 +239,11 @@ pub(crate) async fn list_directory(
     let num_files = items.iter().filter(|e| !e.is_dir).count();
     let truncated = total_count > max_items;
 
-    let listing_path = relative_path_string(dir_path.strip_prefix(canonical_root).unwrap_or(Path::new("")));
+    let listing_path = relative_path_string(
+        dir_path
+            .strip_prefix(canonical_root)
+            .unwrap_or(Path::new("")),
+    );
 
     Ok(DirListing {
         path: listing_path,

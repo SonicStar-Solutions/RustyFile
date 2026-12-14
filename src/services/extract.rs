@@ -210,6 +210,8 @@ mod tests {
 
     /// Builds a minimal valid PDF (correct xref offsets) with one text line.
     fn build_pdf(text: &str) -> Vec<u8> {
+        use std::fmt::Write as _;
+
         let content = format!("BT /F1 24 Tf 72 720 Td ({text}) Tj ET");
         let objects = [
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
@@ -223,18 +225,20 @@ mod tests {
         let mut offsets = Vec::new();
         for (i, object) in objects.iter().enumerate() {
             offsets.push(pdf.len());
-            pdf.push_str(&format!("{} 0 obj\n{}\nendobj\n", i + 1, object));
+            write!(pdf, "{} 0 obj\n{}\nendobj\n", i + 1, object).unwrap();
         }
 
         let xref_offset = pdf.len();
-        pdf.push_str(&format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1));
+        write!(pdf, "xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).unwrap();
         for offset in offsets {
-            pdf.push_str(&format!("{offset:010} 00000 n \n"));
+            writeln!(pdf, "{offset:010} 00000 n ").unwrap();
         }
-        pdf.push_str(&format!(
+        write!(
+            pdf,
             "trailer << /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
             objects.len() + 1
-        ));
+        )
+        .unwrap();
 
         pdf.into_bytes()
     }

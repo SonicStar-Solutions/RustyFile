@@ -60,7 +60,11 @@ async fn tus_chunk_checksum_is_verified() {
         .expect("Failed to query offset");
     assert_eq!(resp.status(), 200);
     assert_eq!(
-        resp.headers().get("upload-offset").unwrap().to_str().unwrap(),
+        resp.headers()
+            .get("upload-offset")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "0",
         "rejected chunk must not advance the offset"
     );

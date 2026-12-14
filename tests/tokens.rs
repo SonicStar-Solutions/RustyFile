@@ -25,7 +25,10 @@ async fn api_token_authenticates_file_requests() {
     let created = create_token(&app, &jwt, "phone").await;
     let token = created["token"].as_str().expect("token missing");
 
-    assert!(token.starts_with("rf_"), "token should carry the rf_ prefix");
+    assert!(
+        token.starts_with("rf_"),
+        "token should carry the rf_ prefix"
+    );
 
     let resp = app
         .client

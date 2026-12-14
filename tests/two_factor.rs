@@ -88,7 +88,10 @@ async fn two_factor_enable_login_and_recovery() {
     assert_eq!(resp.status(), 200);
     let body: serde_json::Value = resp.json().await.unwrap();
     let secret = body["secret"].as_str().unwrap().to_string();
-    assert!(body["otpauth_uri"].as_str().unwrap().starts_with("otpauth://totp/"));
+    assert!(body["otpauth_uri"]
+        .as_str()
+        .unwrap()
+        .starts_with("otpauth://totp/"));
 
     // Confirm with a valid code; recovery codes are returned once.
     let code = totp_code(&secret);

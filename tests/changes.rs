@@ -125,7 +125,10 @@ async fn changes_paginate_with_a_cursor() {
         .iter()
         .map(|r| r["id"].as_i64().unwrap())
         .collect();
-    let second_ids: Vec<i64> = second_rows.iter().map(|r| r["id"].as_i64().unwrap()).collect();
+    let second_ids: Vec<i64> = second_rows
+        .iter()
+        .map(|r| r["id"].as_i64().unwrap())
+        .collect();
     assert!(second_ids.iter().all(|id| !first_ids.contains(id)));
 }
 

@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::api::middleware::auth::require_auth;
 use crate::db::user_repo;
 use crate::error::AppError;
-use crate::services::file_ops;
 use crate::services::change_log::{self, ChangeKind};
+use crate::services::file_ops;
 use crate::services::search_index::SearchIndex;
 use crate::state::AppState;
 

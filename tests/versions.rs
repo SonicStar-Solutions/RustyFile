@@ -14,11 +14,7 @@ async fn save(app: &TestApp, token: &str, path: &str, content: &str) {
     assert_eq!(resp.status(), 200);
 }
 
-async fn list_versions(
-    app: &TestApp,
-    token: &str,
-    path: &str,
-) -> Vec<serde_json::Value> {
+async fn list_versions(app: &TestApp, token: &str, path: &str) -> Vec<serde_json::Value> {
     let resp = app
         .client
         .get(app.url(&format!("/api/versions?path={path}")))
@@ -110,14 +106,9 @@ async fn prune_keeps_newest_versions_and_removes_blobs() {
     }
     assert_eq!(list_versions(&app, &token, "p.txt").await.len(), 4);
 
-    rustyfile::services::versions::prune(
-        &app.db,
-        &app.data_dir.path().to_string_lossy(),
-        2,
-        0,
-    )
-    .await
-    .expect("Failed to prune versions");
+    rustyfile::services::versions::prune(&app.db, &app.data_dir.path().to_string_lossy(), 2, 0)
+        .await
+        .expect("Failed to prune versions");
 
     let versions = list_versions(&app, &token, "p.txt").await;
     assert_eq!(versions.len(), 2);

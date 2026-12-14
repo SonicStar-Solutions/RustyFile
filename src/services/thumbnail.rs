@@ -15,7 +15,8 @@ const MAX_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 pub trait ThumbnailGenerator: Send + Sync {
     /// Generates (or reuses) a thumbnail whose longest edge is at most
     /// `max_dim` pixels.
-    async fn get_or_generate(&self, source: &Path, max_dim: u32) -> Result<PathBuf, ThumbnailError>;
+    async fn get_or_generate(&self, source: &Path, max_dim: u32)
+        -> Result<PathBuf, ThumbnailError>;
 }
 
 #[derive(Clone)]
@@ -62,7 +63,11 @@ impl ThumbWorker {
 
 #[async_trait::async_trait]
 impl ThumbnailGenerator for ThumbWorker {
-    async fn get_or_generate(&self, source: &Path, max_dim: u32) -> Result<PathBuf, ThumbnailError> {
+    async fn get_or_generate(
+        &self,
+        source: &Path,
+        max_dim: u32,
+    ) -> Result<PathBuf, ThumbnailError> {
         let max_dim = max_dim.clamp(1, self.max_dimension);
         let cache_key = self.cache_key(source).await?;
         let cached_path = self.cache_dir.join(format!("{cache_key}_{max_dim}.jpg"));

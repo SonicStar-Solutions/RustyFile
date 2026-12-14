@@ -35,7 +35,9 @@ pub async fn snapshot(
     };
 
     let dir = versions_dir(data_dir);
-    tokio::fs::create_dir_all(&dir).await.map_err(AppError::Io)?;
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(AppError::Io)?;
 
     // Stream into a temp file while hashing, so large files never sit in
     // memory.
@@ -88,18 +90,19 @@ pub async fn restore(
     let target = crate::services::file_ops::safe_resolve(canonical_root, &entry.path)?;
 
     if let Some(parent) = target.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(AppError::Io)?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(AppError::Io)?;
     }
 
     // Keep the content being replaced.
     snapshot(pool, data_dir, &target, &entry.path, None).await?;
 
-    let tmp = target.with_file_name(format!(
-        ".rustyfile_tmp_{}",
-        uuid::Uuid::new_v4()
-    ));
+    let tmp = target.with_file_name(format!(".rustyfile_tmp_{}", uuid::Uuid::new_v4()));
     tokio::fs::copy(&source, &tmp).await.map_err(AppError::Io)?;
-    tokio::fs::rename(&tmp, &target).await.map_err(AppError::Io)?;
+    tokio::fs::rename(&tmp, &target)
+        .await
+        .map_err(AppError::Io)?;
 
     Ok(entry.path)
 }
@@ -126,8 +129,10 @@ pub async fn prune(
         }
     }
 
-    let referenced: std::collections::HashSet<String> =
-        version_repo::referenced_hashes(pool).await?.into_iter().collect();
+    let referenced: std::collections::HashSet<String> = version_repo::referenced_hashes(pool)
+        .await?
+        .into_iter()
+        .collect();
 
     let mut removed_blobs = 0;
     for hash in removed_hashes {
@@ -176,12 +181,11 @@ pub fn spawn_cleanup_task(
 }
 
 /// Copies `source` to `destination` while hashing. Returns (hex hash, bytes).
-async fn copy_and_hash(
-    source: &Path,
-    destination: &Path,
-) -> Result<(String, u64), AppError> {
+async fn copy_and_hash(source: &Path, destination: &Path) -> Result<(String, u64), AppError> {
     let mut src = tokio::fs::File::open(source).await.map_err(AppError::Io)?;
-    let mut dst = tokio::fs::File::create(destination).await.map_err(AppError::Io)?;
+    let mut dst = tokio::fs::File::create(destination)
+        .await
+        .map_err(AppError::Io)?;
 
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; COPY_BUF_BYTES];

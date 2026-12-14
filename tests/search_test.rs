@@ -351,10 +351,12 @@ async fn rename_prefix_moves_children_in_index() {
     let root = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
 
-    let mut config = AppConfig::default();
-    config.root = root.path().to_string_lossy().to_string();
-    config.data_dir = data.path().to_string_lossy().to_string();
-    config.cache_dir = data.path().join("cache").to_string_lossy().to_string();
+    let config = AppConfig {
+        root: root.path().to_string_lossy().to_string(),
+        data_dir: data.path().to_string_lossy().to_string(),
+        cache_dir: data.path().join("cache").to_string_lossy().to_string(),
+        ..AppConfig::default()
+    };
 
     let pool = create_pool(&config).unwrap();
     run_migrations(&pool).await.unwrap();

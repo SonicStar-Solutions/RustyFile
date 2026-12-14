@@ -165,8 +165,7 @@ pub async fn delete_older_than(pool: &Pool, cutoff_ts: i64) -> Result<Vec<String
 pub async fn delete_for_path(pool: &Pool, path: &str) -> Result<Vec<String>, AppError> {
     let path = path.to_string();
     db::interact(pool, move |conn| {
-        let mut stmt =
-            conn.prepare("SELECT content_hash FROM file_versions WHERE path = ?1")?;
+        let mut stmt = conn.prepare("SELECT content_hash FROM file_versions WHERE path = ?1")?;
         let hashes = stmt
             .query_map(params![path], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;

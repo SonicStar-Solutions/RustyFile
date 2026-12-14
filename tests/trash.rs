@@ -151,8 +151,14 @@ async fn restore_conflict_requires_rename() {
     let body: serde_json::Value = resp.json().await.unwrap();
     let restored = body["path"].as_str().unwrap();
     assert_ne!(restored, "dup.txt");
-    assert_eq!(std::fs::read(app.root_dir.path().join(restored)).unwrap(), b"old");
-    assert_eq!(std::fs::read(app.root_dir.path().join("dup.txt")).unwrap(), b"new");
+    assert_eq!(
+        std::fs::read(app.root_dir.path().join(restored)).unwrap(),
+        b"old"
+    );
+    assert_eq!(
+        std::fs::read(app.root_dir.path().join("dup.txt")).unwrap(),
+        b"new"
+    );
 }
 
 #[tokio::test]

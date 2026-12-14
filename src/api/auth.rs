@@ -188,12 +188,8 @@ async fn login(
             if let Some(two_factor) = user_repo::get_2fa(&state.db, user.id).await? {
                 if two_factor.enabled {
                     let verified = match (&body.otp, &body.recovery_code) {
-                        (Some(otp), _) => {
-                            verify_totp(&two_factor.secret, &user.username, otp)?
-                        }
-                        (None, Some(code)) => {
-                            verify_recovery_code(&state, user.id, code).await?
-                        }
+                        (Some(otp), _) => verify_totp(&two_factor.secret, &user.username, otp)?,
+                        (None, Some(code)) => verify_recovery_code(&state, user.id, code).await?,
                         _ => false,
                     };
                     if !verified {
@@ -581,9 +577,7 @@ async fn disable_2fa(
     let two_factor = user_repo::get_2fa(&state.db, user.id)
         .await?
         .filter(|two_factor| two_factor.enabled)
-        .ok_or_else(|| {
-            AppError::BadRequest("Two-factor authentication is not enabled".into())
-        })?;
+        .ok_or_else(|| AppError::BadRequest("Two-factor authentication is not enabled".into()))?;
 
     let verified = match (&body.otp, &body.recovery_code) {
         (Some(otp), _) => verify_totp(&two_factor.secret, &user.username, otp)?,

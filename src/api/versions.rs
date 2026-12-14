@@ -122,20 +122,12 @@ pub(crate) async fn restore_version(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<RestoreVersionResponse>, AppError> {
-    let path = versions::restore(
-        &state.db,
-        &state.config.data_dir,
-        &state.canonical_root,
-        id,
-    )
-    .await?;
+    let path =
+        versions::restore(&state.db, &state.config.data_dir, &state.canonical_root, id).await?;
 
     if let Ok(resolved) = file_ops::safe_resolve(&state.canonical_root, &path) {
         if let Some(parent) = resolved.parent() {
-            state
-                .dir_cache
-                .invalidate(&parent.to_string_lossy().into_owned())
-                .await;
+            state.dir_cache.invalidate(&parent.to_string_lossy()).await;
         }
     }
 

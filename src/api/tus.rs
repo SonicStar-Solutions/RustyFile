@@ -310,27 +310,25 @@ pub(crate) async fn append_chunk(
 
     // Optional TUS checksum extension (sha256 only): the digest covers this
     // request's chunk, not the whole upload.
-    let expected_checksum: Option<Vec<u8>> = match headers
-        .get("upload-checksum")
-        .and_then(|v| v.to_str().ok())
-    {
-        Some(raw) => {
-            let (algorithm, value) = raw
-                .split_once(' ')
-                .ok_or_else(|| AppError::BadRequest("Invalid Upload-Checksum header".into()))?;
-            if algorithm != "sha256" {
-                return Err(AppError::BadRequest(
-                    "Unsupported checksum algorithm (sha256 only)".into(),
-                ));
+    let expected_checksum: Option<Vec<u8>> =
+        match headers.get("upload-checksum").and_then(|v| v.to_str().ok()) {
+            Some(raw) => {
+                let (algorithm, value) = raw
+                    .split_once(' ')
+                    .ok_or_else(|| AppError::BadRequest("Invalid Upload-Checksum header".into()))?;
+                if algorithm != "sha256" {
+                    return Err(AppError::BadRequest(
+                        "Unsupported checksum algorithm (sha256 only)".into(),
+                    ));
+                }
+                Some(
+                    STANDARD.decode(value.trim()).map_err(|_| {
+                        AppError::BadRequest("Invalid Upload-Checksum encoding".into())
+                    })?,
+                )
             }
-            Some(
-                STANDARD
-                    .decode(value.trim())
-                    .map_err(|_| AppError::BadRequest("Invalid Upload-Checksum encoding".into()))?,
-            )
-        }
-        None => None,
-    };
+            None => None,
+        };
 
     // Serialize the offset check, file append, and offset update per upload-id
     // so concurrent PATCHes cannot interleave and corrupt the temp file.
