@@ -1,4 +1,3 @@
-pub mod share_repo;
 pub mod user_repo;
 
 use deadpool_sqlite::{Config, Pool, PoolConfig, Runtime};
@@ -119,6 +118,15 @@ pub async fn run_migrations(pool: &Pool) -> anyhow::Result<()> {
             conn.execute_batch(include_str!("../../migrations/V5__content_fts.sql"))?;
             conn.execute(
                 "INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', 5)",
+                [],
+            )?;
+        }
+
+        if current_version < 6 {
+            tracing::info!("Applying migration V6: remove share links");
+            conn.execute_batch(include_str!("../../migrations/V6__drop_shares.sql"))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', 6)",
                 [],
             )?;
         }

@@ -222,9 +222,6 @@ async fn main() -> anyhow::Result<()> {
         shutdown_token.clone(),
     );
 
-    // Expired share links 404 lazily; this daily sweep removes dead rows.
-    api::shares::spawn_cleanup_task(state.db.clone(), shutdown_token.clone());
-
     // HLS segment cleanup (every 30 min, removes dirs older than 2h).
     {
         let hls_dir = state.transcoder.segment_dir().to_path_buf();
