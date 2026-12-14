@@ -385,3 +385,38 @@ async fn rename_prefix_moves_children_in_index() {
     assert_eq!(results.total, 1);
     assert_eq!(results.results[0].entry.path, "renamed/child.txt");
 }
+
+#[tokio::test]
+async fn content_search_indexes_docx_text() {
+    use std::io::Write;
+
+    let app = TestApp::spawn().await;
+    let token = app.create_admin().await;
+
+    let path = app.root_dir.path().join("report.docx");
+    {
+        let file = std::fs::File::create(&path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("word/document.xml", options).unwrap();
+        zip.write_all(
+            b"<w:document><w:body><w:p><w:t>uniquequokka marker</w:t></w:p></w:body></w:document>",
+        )
+        .unwrap();
+        zip.finish().unwrap();
+    }
+    app.reindex().await;
+
+    let resp = app
+        .client
+        .get(app.url("/api/fs/search?q=uniquequokka&scope=content"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("Failed to search");
+    assert_eq!(resp.status(), 200);
+
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["total"], 1, "docx text should be content-indexed");
+    assert_eq!(body["results"][0]["path"], "report.docx");
+}

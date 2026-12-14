@@ -202,6 +202,13 @@ struct IndexEntry {
 /// unreadable. Never fails — ineligible files just skip content indexing.
 fn read_indexable_content(abs_path: &Path, size: u64, extension: Option<&str>) -> Option<String> {
     let ext = extension?;
+
+    // PDFs and Office documents are binary containers; go through the
+    // extraction pipeline instead of the text sniff below.
+    if crate::services::extract::is_extractable(ext) {
+        return crate::services::extract::extract_text(abs_path, ext);
+    }
+
     if !CONTENT_INDEX_EXTENSIONS.contains(&ext) {
         return None;
     }
