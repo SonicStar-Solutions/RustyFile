@@ -1,8 +1,8 @@
 //! OpenAPI document for the HTTP API.
 //!
 //! This document is the contract the Kotlin Multiplatform client generates
-//! its models from. A snapshot lives in `docs/openapi.json` and is checked by
-//! `tests/openapi.rs`; regenerate it with:
+//! its models from. A snapshot lives in `tests/fixtures/openapi.json` and is
+//! checked by `tests/openapi.rs`; regenerate it with:
 //!
 //! ```text
 //! cargo test openapi_write_snapshot -- --ignored

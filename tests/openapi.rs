@@ -56,7 +56,7 @@ fn every_route_is_documented() {
 fn openapi_snapshot_is_current() {
     let spec = rustyfile::api::openapi::ApiDoc::openapi();
     let json = serde_json::to_string_pretty(&spec).expect("OpenAPI document serializes");
-    let committed = include_str!("../docs/openapi.json");
+    let committed = include_str!("fixtures/openapi.json");
 
     assert_eq!(
         json.trim(),
@@ -73,7 +73,8 @@ fn openapi_write_snapshot() {
     let spec = rustyfile::api::openapi::ApiDoc::openapi();
     let json = serde_json::to_string_pretty(&spec).expect("OpenAPI document serializes");
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("docs")
+        .join("tests")
+        .join("fixtures")
         .join("openapi.json");
     std::fs::create_dir_all(path.parent().expect("docs dir")).expect("create docs dir");
     std::fs::write(&path, format!("{json}\n")).expect("write OpenAPI snapshot");
