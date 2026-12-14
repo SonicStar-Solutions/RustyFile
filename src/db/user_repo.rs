@@ -2,6 +2,7 @@ use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::SaltString;
 use argon2::{Argon2, PasswordHasher};
 use deadpool_sqlite::Pool;
+use rusqlite::OptionalExtension;
 use serde::Serialize;
 
 use crate::db;
@@ -115,6 +116,158 @@ pub(crate) async fn find_by_id(pool: &Pool, user_id: i64) -> Result<Option<User>
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e),
         }
+    })
+    .await
+}
+
+// ── Password and two-factor authentication state ──────────────────────────
+
+/// TOTP state for a user (base32 secret + whether 2FA is active).
+#[derive(Debug, Clone)]
+pub struct TwoFactor {
+    pub secret: String,
+    pub enabled: bool,
+}
+
+pub(crate) async fn get_2fa(pool: &Pool, user_id: i64) -> Result<Option<TwoFactor>, AppError> {
+    db::interact(pool, move |conn| {
+        conn.query_row(
+            "SELECT totp_secret, enabled FROM user_2fa WHERE user_id = ?1",
+            rusqlite::params![user_id],
+            |row| {
+                Ok(TwoFactor {
+                    secret: row.get(0)?,
+                    enabled: row.get::<_, i64>(1)? != 0,
+                })
+            },
+        )
+        .optional()
+    })
+    .await
+}
+
+/// Stores a pending (not yet enabled) TOTP secret. Re-running setup replaces
+/// it and disables 2FA until the code is confirmed.
+pub(crate) async fn upsert_2fa_secret(
+    pool: &Pool,
+    user_id: i64,
+    secret: &str,
+) -> Result<(), AppError> {
+    let secret = secret.to_string();
+    let now = chrono::Utc::now().timestamp();
+    db::interact(pool, move |conn| {
+        conn.execute(
+            "INSERT INTO user_2fa (user_id, totp_secret, enabled, updated_at) \
+             VALUES (?1, ?2, 0, ?3) \
+             ON CONFLICT(user_id) DO UPDATE SET \
+               totp_secret = excluded.totp_secret, enabled = 0, updated_at = excluded.updated_at",
+            rusqlite::params![user_id, secret, now],
+        )?;
+        Ok(())
+    })
+    .await
+}
+
+pub(crate) async fn set_2fa_enabled(
+    pool: &Pool,
+    user_id: i64,
+    enabled: bool,
+) -> Result<(), AppError> {
+    let now = chrono::Utc::now().timestamp();
+    db::interact(pool, move |conn| {
+        conn.execute(
+            "UPDATE user_2fa SET enabled = ?1, updated_at = ?2 WHERE user_id = ?3",
+            rusqlite::params![i64::from(enabled), now, user_id],
+        )?;
+        Ok(())
+    })
+    .await
+}
+
+/// Removes the TOTP secret and all recovery codes.
+pub(crate) async fn delete_2fa(pool: &Pool, user_id: i64) -> Result<(), AppError> {
+    db::interact(pool, move |conn| {
+        conn.execute(
+            "DELETE FROM recovery_codes WHERE user_id = ?1",
+            rusqlite::params![user_id],
+        )?;
+        conn.execute(
+            "DELETE FROM user_2fa WHERE user_id = ?1",
+            rusqlite::params![user_id],
+        )?;
+        Ok(())
+    })
+    .await
+}
+
+/// Replaces all recovery codes with `hashes` (one per code).
+pub(crate) async fn replace_recovery_codes(
+    pool: &Pool,
+    user_id: i64,
+    hashes: Vec<String>,
+) -> Result<(), AppError> {
+    db::interact(pool, move |conn| {
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM recovery_codes WHERE user_id = ?1",
+            rusqlite::params![user_id],
+        )?;
+        for hash in hashes {
+            tx.execute(
+                "INSERT INTO recovery_codes (user_id, code_hash) VALUES (?1, ?2)",
+                rusqlite::params![user_id, hash],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    })
+    .await
+}
+
+/// Unused recovery codes as `(id, hash)` pairs.
+pub(crate) async fn unused_recovery_codes(
+    pool: &Pool,
+    user_id: i64,
+) -> Result<Vec<(i64, String)>, AppError> {
+    db::interact(pool, move |conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, code_hash FROM recovery_codes \
+             WHERE user_id = ?1 AND used_at IS NULL",
+        )?;
+        let rows = stmt
+            .query_map(rusqlite::params![user_id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    })
+    .await
+}
+
+pub(crate) async fn mark_recovery_code_used(pool: &Pool, id: i64) -> Result<(), AppError> {
+    let now = chrono::Utc::now().timestamp();
+    db::interact(pool, move |conn| {
+        conn.execute(
+            "UPDATE recovery_codes SET used_at = ?1 WHERE id = ?2",
+            rusqlite::params![now, id],
+        )?;
+        Ok(())
+    })
+    .await
+}
+
+pub(crate) async fn update_password(
+    pool: &Pool,
+    user_id: i64,
+    password_hash: &str,
+) -> Result<(), AppError> {
+    let password_hash = password_hash.to_string();
+    db::interact(pool, move |conn| {
+        conn.execute(
+            "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+            rusqlite::params![password_hash, user_id],
+        )?;
+        Ok(())
     })
     .await
 }

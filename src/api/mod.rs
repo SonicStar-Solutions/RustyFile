@@ -98,7 +98,7 @@ pub fn build_router(state: AppState) -> Router {
     let cached_api_routes = Router::new()
         .nest("/health", health::routes())
         .nest("/setup", setup::routes())
-        .nest("/auth", auth::routes())
+        .nest("/auth", auth::routes(state.clone()))
         .nest(
             "/fs/search",
             search::routes(state.clone()).route_layer(axum_mw::from_fn_with_state(

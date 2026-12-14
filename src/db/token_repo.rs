@@ -128,6 +128,17 @@ pub async fn revoke(pool: &Pool, user_id: i64, id: i64) -> Result<bool, AppError
     Ok(removed > 0)
 }
 
+/// Deletes every token belonging to `user_id` (e.g. after a password change).
+pub async fn revoke_all(pool: &Pool, user_id: i64) -> Result<usize, AppError> {
+    db::interact(pool, move |conn| {
+        conn.execute(
+            "DELETE FROM api_tokens WHERE user_id = ?1",
+            params![user_id],
+        )
+    })
+    .await
+}
+
 /// Records token usage, throttled so one token writes at most once a minute.
 pub async fn touch_last_used(pool: &Pool, id: i64, now: i64) -> Result<(), AppError> {
     db::interact(pool, move |conn| {
