@@ -170,6 +170,15 @@ pub async fn run_migrations(pool: &Pool) -> anyhow::Result<()> {
             )?;
         }
 
+        if current_version < 11 {
+            tracing::info!("Applying migration V11: favorites");
+            conn.execute_batch(include_str!("../../migrations/V11__favorites.sql"))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', 11)",
+                [],
+            )?;
+        }
+
         Ok::<_, rusqlite::Error>(())
     })
     .await
