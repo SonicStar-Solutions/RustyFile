@@ -9,6 +9,7 @@ pub mod middleware;
 pub mod search;
 pub mod setup;
 pub mod thumbs;
+pub mod tokens;
 pub mod tus;
 
 use std::net::{IpAddr, SocketAddr};
@@ -101,6 +102,7 @@ pub fn build_router(state: AppState) -> Router {
             )),
         )
         .nest("/fs", files::routes(state.clone()))
+        .nest("/tokens", tokens::routes(state.clone()))
         // Axum nest doesn't match trailing slash.
         .route("/fs/", get(|| async { Redirect::permanent("/api/fs") }))
         .layer(SetResponseHeaderLayer::overriding(

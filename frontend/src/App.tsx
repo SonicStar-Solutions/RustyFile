@@ -10,6 +10,7 @@ const BrowserPage = lazy(() => import('./pages/BrowserPage'))
 const EditorPage = lazy(() => import('./pages/EditorPage'))
 const PlayerPage = lazy(() => import('./pages/PlayerPage'))
 const PreviewPage = lazy(() => import('./pages/PreviewPage'))
+const SettingsPage = lazy(() => import('./pages/SettingsPage'))
 
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
@@ -59,6 +60,7 @@ function AppRoutes() {
         <Route path="/edit/*" element={<Suspense fallback={<LoadingScreen />}><EditorPage /></Suspense>} />
         <Route path="/play/*" element={<Suspense fallback={<LoadingScreen />}><PlayerPage /></Suspense>} />
         <Route path="/preview/*" element={<Suspense fallback={<LoadingScreen />}><PreviewPage /></Suspense>} />
+        <Route path="/settings" element={<Suspense fallback={<LoadingScreen />}><SettingsPage /></Suspense>} />
         <Route
           path="/stash/*"
           element={

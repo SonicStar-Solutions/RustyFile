@@ -20,6 +20,8 @@ log_format = "pretty"    # "pretty" or "json"
 # Authentication
 jwt_expiry_hours = 2
 min_password_length = 10
+# Default lifetime in days for newly created API tokens (0 = never expires).
+api_token_expiry_days = 0
 
 # Setup wizard timeout (minutes)
 setup_timeout_minutes = 5

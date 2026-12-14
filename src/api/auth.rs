@@ -204,7 +204,11 @@ async fn logout(
     headers: HeaderMap,
 ) -> impl axum::response::IntoResponse {
     if let Ok(token) = extract_token(&headers) {
-        state.token_blocklist.insert(token, ()).await;
+        // Only JWTs are blocklisted; API tokens are revoked through
+        // DELETE /api/tokens/{id}.
+        if !token.starts_with(crate::db::token_repo::TOKEN_PREFIX) {
+            state.token_blocklist.insert(token, ()).await;
+        }
     }
 
     let mut clear_cookie =

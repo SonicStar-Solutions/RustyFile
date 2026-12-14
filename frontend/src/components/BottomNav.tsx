@@ -1,11 +1,11 @@
 import { NavLink, useLocation } from 'react-router'
-import { Folder, EditPencil, MediaVideo, ShareAndroid } from 'iconoir-react'
+import { Folder, EditPencil, MediaVideo, Settings } from 'iconoir-react'
 
 const TABS = [
   { to: '/browse', label: 'BROWSE', icon: Folder, needsFile: false },
   { to: '/edit', label: 'EDITOR', icon: EditPencil, needsFile: true },
   { to: '/play', label: 'MEDIA', icon: MediaVideo, needsFile: true },
-  { to: '/shares', label: 'SHARES', icon: ShareAndroid, needsFile: false },
+  { to: '/settings', label: 'SETTINGS', icon: Settings, needsFile: false },
 ] as const
 
 export default function BottomNav() {

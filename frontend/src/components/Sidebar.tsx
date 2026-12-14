@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { NavLink } from 'react-router'
-import { Folder, HardDrive } from 'iconoir-react'
+import { Folder, HardDrive, Settings } from 'iconoir-react'
 import { api } from '../api/client'
 import type { DirListing } from '../lib/types'
 
@@ -73,6 +73,19 @@ export default function Sidebar() {
             {d.name}
           </NavLink>
         ))}
+        <NavLink
+          to="/settings"
+          className={({ isActive }) =>
+            `flex items-center gap-3 h-10 px-3 font-mono text-[13px] uppercase tracking-wider transition-colors ${
+              isActive
+                ? 'text-primary bg-surface border border-borders'
+                : 'text-muted border border-transparent hover:bg-surface hover:border-borders'
+            }`
+          }
+        >
+          <Settings width={18} height={18} strokeWidth={1.8} />
+          Settings
+        </NavLink>
       </nav>
 
       {/* TODO: wire to /api/system/info when available */}

@@ -1,3 +1,4 @@
+pub mod token_repo;
 pub mod user_repo;
 
 use deadpool_sqlite::{Config, Pool, PoolConfig, Runtime};
@@ -127,6 +128,15 @@ pub async fn run_migrations(pool: &Pool) -> anyhow::Result<()> {
             conn.execute_batch(include_str!("../../migrations/V6__drop_shares.sql"))?;
             conn.execute(
                 "INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', 6)",
+                [],
+            )?;
+        }
+
+        if current_version < 7 {
+            tracing::info!("Applying migration V7: personal API tokens");
+            conn.execute_batch(include_str!("../../migrations/V7__api_tokens.sql"))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', 7)",
                 [],
             )?;
         }

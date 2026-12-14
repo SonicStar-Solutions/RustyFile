@@ -49,6 +49,7 @@ impl TestApp {
             secure_cookie: false,
             blocked_upload_extensions: ".php,.exe".into(),
             api_rate_limit: 120,
+            api_token_expiry_days: 0,
         };
 
         let pool = create_pool(&config).expect("Failed to create pool");
