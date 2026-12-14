@@ -22,6 +22,10 @@ export interface DirListing {
   items: FileEntry[]
   num_dirs: number
   num_files: number
+  /** Present when the listing was paged with `limit`. */
+  next_cursor?: string | null
+  total?: number | null
+  truncated?: boolean
 }
 
 export interface FileInfo {

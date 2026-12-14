@@ -32,6 +32,17 @@ pub(crate) enum SortField {
     Unknown,
 }
 
+impl SortField {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Name | Self::Unknown => "name",
+            Self::Size => "size",
+            Self::Modified => "modified",
+            Self::Type => "type",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub(crate) struct BrowseQuery {
@@ -39,6 +50,34 @@ pub(crate) struct BrowseQuery {
     #[serde(default)]
     pub sort: SortField,
     pub order: Option<String>,
+    /// Maximum number of entries to return (clamped to `max_listing_items`).
+    pub limit: Option<usize>,
+    /// Opaque cursor from a previous response's `next_cursor`.
+    pub cursor: Option<String>,
+}
+
+/// Opaque pagination cursor: binds a page to the listing it came from so a
+/// cursor cannot be replayed against a different path or sort order.
+#[derive(Debug, Serialize, Deserialize)]
+struct ListingCursor {
+    path: String,
+    sort: String,
+    order: String,
+    offset: usize,
+}
+
+fn encode_cursor(cursor: &ListingCursor) -> String {
+    use base64::Engine;
+    let json = serde_json::to_vec(cursor).expect("listing cursor is serializable");
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json)
+}
+
+fn decode_cursor(raw: &str) -> Result<ListingCursor, AppError> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(raw)
+        .map_err(|_| AppError::BadRequest("Invalid cursor".into()))?;
+    serde_json::from_slice(&bytes).map_err(|_| AppError::BadRequest("Invalid cursor".into()))
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -76,7 +115,7 @@ pub(crate) struct MutationResponse {
     security(("bearer_auth" = [])),
     params(BrowseQuery),
     responses(
-        (status = 200, description = "Directory listing (DirListing)"),
+        (status = 200, description = "Directory listing (DirListing); paged when `limit` is set, with `next_cursor` for the next page"),
         (status = 400, body = crate::api::openapi::ErrorBody),
         (status = 401, body = crate::api::openapi::ErrorBody),
         (status = 404, body = crate::api::openapi::ErrorBody),
@@ -122,6 +161,27 @@ async fn browse_inner(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let resolved = file_ops::safe_resolve(&state.canonical_root, &user_path)?;
 
+    let ascending = query.order.as_deref().unwrap_or("asc") != "desc";
+    let order = if ascending { "asc" } else { "desc" };
+    let limit = query
+        .limit
+        .map(|l| l.clamp(1, state.config.max_listing_items));
+    let offset = match &query.cursor {
+        Some(raw) => {
+            let cursor = decode_cursor(raw)?;
+            if cursor.path != user_path
+                || cursor.sort != query.sort.as_str()
+                || cursor.order != order
+            {
+                return Err(AppError::BadRequest(
+                    "Cursor does not belong to this listing request".into(),
+                ));
+            }
+            cursor.offset
+        }
+        None => 0,
+    };
+
     let metadata = tokio::fs::metadata(&resolved)
         .await
         .map_err(|_| AppError::NotFound("Path not found".into()))?;
@@ -143,7 +203,6 @@ async fn browse_inner(
         // Sort via an index vector to avoid deep-cloning the entire DirListing.
         let items = &cached.items;
         let sort_field = &query.sort;
-        let ascending = query.order.as_deref().unwrap_or("asc") != "desc";
 
         let mut indices: Vec<usize> = (0..items.len()).collect();
         indices.sort_by(|&i, &j| {
@@ -178,14 +237,36 @@ async fn browse_inner(
 
         let sorted_items: Vec<&file_ops::FileEntry> = indices.iter().map(|&i| &items[i]).collect();
 
+        let total = sorted_items.len();
+        let page_end = match limit {
+            Some(l) => offset.saturating_add(l).min(total),
+            None => total,
+        };
+        let page: &[&file_ops::FileEntry] = if offset >= total {
+            &[]
+        } else {
+            &sorted_items[offset..page_end]
+        };
+        let next_cursor = if limit.is_some() && page_end < total {
+            Some(encode_cursor(&ListingCursor {
+                path: user_path.clone(),
+                sort: sort_field.as_str().to_string(),
+                order: order.to_string(),
+                offset: page_end,
+            }))
+        } else {
+            None
+        };
+
         // Build response JSON directly from the Arc without cloning the listing.
         let response = serde_json::json!({
             "path": cached.path,
-            "items": sorted_items,
+            "items": page,
             "num_dirs": cached.num_dirs,
             "num_files": cached.num_files,
-            "total": cached.total,
+            "total": if limit.is_some() { Some(total) } else { cached.total },
             "truncated": cached.truncated,
+            "next_cursor": next_cursor,
         });
 
         Ok(Json(response))
