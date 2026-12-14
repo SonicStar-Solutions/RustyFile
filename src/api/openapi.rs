@@ -16,8 +16,8 @@ use utoipa::{Modify, OpenApi};
 
 use crate::api::middleware::auth::require_auth;
 use crate::api::{
-    archive, auth, changes, download, events, favorites, files, health, hls, search, setup, thumbs,
-    tokens, trash, tus, versions,
+    archive, auth, changes, download, events, favorites, files, health, hls, search, setup, system,
+    thumbs, tokens, trash, tus, versions,
 };
 use crate::services::file_ops;
 use crate::services::search_index::{FileType, SearchHit, SearchResults, SearchScope};
@@ -83,6 +83,7 @@ impl Modify for SecurityAddon {
         favorites::add_favorite,
         favorites::remove_favorite,
         favorites::list_recent,
+        system::system_stats,
         trash::list_trash,
         trash::restore_entry,
         trash::purge_entry,
@@ -143,6 +144,7 @@ impl Modify for SecurityAddon {
         favorites::FavoritesResponse,
         favorites::RecentEntry,
         favorites::RecentResponse,
+        system::SystemStats,
         trash::TrashListResponse,
         trash::RestoreResponse,
         crate::db::trash_repo::TrashEntry,

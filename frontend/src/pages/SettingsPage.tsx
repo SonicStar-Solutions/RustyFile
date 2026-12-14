@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Copy, Plus, Trash } from 'iconoir-react'
 import { api } from '../api/client'
-import { formatDate } from '../lib/format'
+import { formatDate, formatSize } from '../lib/format'
 
 interface ApiToken {
   id: number
@@ -20,6 +20,18 @@ interface CreatedApiToken extends ApiToken {
 interface TwoFactorSetup {
   secret: string
   otpauth_uri: string
+}
+
+interface SystemStats {
+  files: number
+  directories: number
+  total_bytes: number
+  trash_entries: number
+  trash_bytes: number
+  version_entries: number
+  versions_bytes: number
+  thumbnails_bytes: number
+  db_bytes: number
 }
 
 function formatUnix(seconds: number | null): string {
@@ -103,6 +115,9 @@ export default function SettingsPage() {
   const [disablePassword, setDisablePassword] = useState('')
   const [disableCode, setDisableCode] = useState('')
 
+  // Storage stats
+  const [stats, setStats] = useState<SystemStats | null>(null)
+
   const load = useCallback(async () => {
     setError(null)
     try {
@@ -121,6 +136,10 @@ export default function SettingsPage() {
       .get<{ enabled: boolean }>('/api/auth/2fa/status')
       .then((res) => setTwoFactorEnabled(res.enabled))
       .catch(() => setTwoFactorEnabled(null))
+    api
+      .get<SystemStats>('/api/system/stats')
+      .then(setStats)
+      .catch(() => setStats(null))
   }, [load])
 
   const handleCreate = useCallback(async () => {
@@ -351,6 +370,34 @@ export default function SettingsPage() {
               >
                 DISABLE 2FA
               </button>
+            </div>
+          )}
+        </Section>
+
+        <Section title="Storage" hint="Usage of the data root and internal directories">
+          {stats ? (
+            <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-8 gap-y-2">
+              {(
+                [
+                  ['FILES', `${stats.files} (${stats.directories} dirs)`],
+                  ['DATA', formatSize(stats.total_bytes)],
+                  ['TRASH', `${stats.trash_entries} · ${formatSize(stats.trash_bytes)}`],
+                  ['VERSIONS', `${stats.version_entries} · ${formatSize(stats.versions_bytes)}`],
+                  ['THUMBNAILS', formatSize(stats.thumbnails_bytes)],
+                  ['DATABASE', formatSize(stats.db_bytes)],
+                ] as const
+              ).map(([label, value]) => (
+                <div key={label} className="flex items-center justify-between gap-4 border-b border-borders/50 pb-1">
+                  <dt className="font-mono text-[10px] text-muted uppercase tracking-widest">
+                    {label}
+                  </dt>
+                  <dd className="font-mono text-[12px] text-text-main">{value}</dd>
+                </div>
+              ))}
+            </dl>
+          ) : (
+            <div className="font-mono text-[12px] text-muted uppercase tracking-widest">
+              [ UNAVAILABLE ]
             </div>
           )}
         </Section>

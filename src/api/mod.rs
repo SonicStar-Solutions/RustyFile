@@ -11,6 +11,7 @@ pub mod middleware;
 pub mod openapi;
 pub mod search;
 pub mod setup;
+pub mod system;
 pub mod thumbs;
 pub mod tokens;
 pub mod trash;
@@ -113,6 +114,7 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/versions", versions::routes(state.clone()))
         .nest("/favorites", favorites::favorite_routes(state.clone()))
         .nest("/recent", favorites::recent_routes(state.clone()))
+        .nest("/system", system::routes(state.clone()))
         .nest("/openapi.json", openapi::routes(state.clone()))
         // Axum nest doesn't match trailing slash.
         .route("/fs/", get(|| async { Redirect::permanent("/api/fs") }))
