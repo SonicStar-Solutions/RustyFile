@@ -85,7 +85,7 @@ pub fn spawn(state: &AppState, shutdown: CancellationToken) {
                                 }
                             }
                             if let Ok(rel) = path.strip_prefix(&*watch_root) {
-                                let rel_str = rel.to_string_lossy().to_string();
+                                let rel_str = event_path(rel);
                                 if path.exists() {
                                     let _ = search_indexer.upsert(&rel_str).await;
                                 } else {

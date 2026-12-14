@@ -480,7 +480,7 @@ impl SearchIndex for SearchIndexer {
                 params![new, new_name, old],
             )?;
 
-            let children_pattern = format!("{}/\\%", escaped_old);
+            let children_pattern = format!("{}/%", escaped_old);
             let old_prefix_len = old.len() as i64;
 
             conn.execute(
@@ -814,11 +814,9 @@ fn walk_dir_recursive(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
 
-        let rel_path = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .into_owned();
+        let rel_path = crate::services::file_ops::relative_path_string(
+            path.strip_prefix(root).unwrap_or(&path),
+        );
 
         let extension = if is_dir {
             None

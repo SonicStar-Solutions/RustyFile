@@ -108,9 +108,7 @@ async fn search_pagination() {
     assert_eq!(body["results"].as_array().unwrap().len(), 2);
 }
 
-// ── Full-text content search (FTS5) ─────────────────────────────────────
-
-/// Snippet markers emitted by the backend (see search_index::SNIPPET_START/END).
+// ── Full-text content search (FTS5) ─────────────────────────────────────/// Snippet markers emitted by the backend (see search_index::SNIPPET_START/END).
 const SNIPPET_START: char = '\u{e000}';
 const SNIPPET_END: char = '\u{e001}';
 
@@ -338,4 +336,52 @@ async fn search_filters_by_directory_type() {
     let body: serde_json::Value = resp.json().await.unwrap();
     let results = body["results"].as_array().unwrap();
     assert!(results.iter().all(|r| r["is_dir"].as_bool().unwrap()));
+}
+
+/// Regression: renaming a directory in the index must move its children too
+/// (the SQL LIKE escape previously treated the wildcard as a literal `%`).
+#[tokio::test]
+async fn rename_prefix_moves_children_in_index() {
+    use std::sync::Arc;
+
+    use rustyfile::config::AppConfig;
+    use rustyfile::db::{create_pool, run_migrations};
+    use rustyfile::services::search_index::{SearchIndexer, SearchQuery, SearchScope};
+
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+
+    let mut config = AppConfig::default();
+    config.root = root.path().to_string_lossy().to_string();
+    config.data_dir = data.path().to_string_lossy().to_string();
+    config.cache_dir = data.path().join("cache").to_string_lossy().to_string();
+
+    let pool = create_pool(&config).unwrap();
+    run_migrations(&pool).await.unwrap();
+
+    std::fs::create_dir_all(root.path().join("dir")).unwrap();
+    std::fs::write(root.path().join("dir").join("child.txt"), b"content").unwrap();
+
+    let indexer = SearchIndexer::new(pool, Arc::new(root.path().canonicalize().unwrap()));
+    indexer.full_reindex().await.unwrap();
+    indexer.rename_prefix("dir", "renamed").await.unwrap();
+
+    let results = indexer
+        .search(SearchQuery {
+            q: "child".into(),
+            scope: SearchScope::Names,
+            file_type: None,
+            min_size: None,
+            max_size: None,
+            after: None,
+            before: None,
+            path: None,
+            limit: 50,
+            offset: 0,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(results.total, 1);
+    assert_eq!(results.results[0].entry.path, "renamed/child.txt");
 }
