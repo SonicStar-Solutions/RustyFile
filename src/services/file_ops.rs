@@ -44,7 +44,35 @@ pub(crate) fn sanitize_filename(raw: &str) -> Result<String, AppError> {
     Ok(name)
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// Root-relative path as the API represents it: forward slashes on every
+/// platform (Windows `Path` display uses backslashes) and no leading
+/// separator. Empty for the root itself.
+pub(crate) fn relative_path_string(path: &Path) -> String {
+    path.components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Validator for a file entity, derived from size and modification time.
+/// Downloads and writes use the same value so an If-Match from a download or
+/// file-info response works on the next save.
+pub(crate) fn etag(metadata: &std::fs::Metadata) -> String {
+    let modified = metadata
+        .modified()
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&metadata.len().to_le_bytes());
+    hasher.update(&modified.as_nanos().to_le_bytes());
+    format!("\"{}\"", &hasher.finalize().to_hex()[..32])
+}
+
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct FileEntry {
     pub name: String,
     pub path: String,
@@ -55,7 +83,7 @@ pub struct FileEntry {
     pub extension: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct DirListing {
     pub path: String,
     pub items: Vec<FileEntry>,
@@ -86,11 +114,11 @@ impl FileEntry {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
 
-        let rel_path = entry_path
-            .strip_prefix(canonical_root)
-            .unwrap_or(entry_path)
-            .to_string_lossy()
-            .into_owned();
+        let rel_path = relative_path_string(
+            entry_path
+                .strip_prefix(canonical_root)
+                .unwrap_or(entry_path),
+        );
 
         let extension = if is_dir {
             None
@@ -211,11 +239,11 @@ pub(crate) async fn list_directory(
     let num_files = items.iter().filter(|e| !e.is_dir).count();
     let truncated = total_count > max_items;
 
-    let listing_path = dir_path
-        .strip_prefix(canonical_root)
-        .unwrap_or(Path::new(""))
-        .to_string_lossy()
-        .into_owned();
+    let listing_path = relative_path_string(
+        dir_path
+            .strip_prefix(canonical_root)
+            .unwrap_or(Path::new("")),
+    );
 
     Ok(DirListing {
         path: listing_path,
@@ -450,6 +478,21 @@ mod tests {
                 resolved.display()
             );
         }
+    }
+
+    #[test]
+    fn relative_paths_use_forward_slashes() {
+        #[cfg(windows)]
+        let path = Path::new(r"notes\sub\file.txt");
+        #[cfg(not(windows))]
+        let path = Path::new("notes/sub/file.txt");
+
+        assert_eq!(relative_path_string(path), "notes/sub/file.txt");
+    }
+
+    #[test]
+    fn root_relative_path_is_empty() {
+        assert_eq!(relative_path_string(Path::new("")), "");
     }
 
     #[test]

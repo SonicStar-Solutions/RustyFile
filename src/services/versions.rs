@@ -1,0 +1,221 @@
+//! Version history: snapshots a file's content before it is overwritten,
+//! stores payloads content-addressed under `<data_dir>/versions`, and prunes
+//! them by count and age.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use deadpool_sqlite::Pool;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
+
+use crate::db::version_repo;
+use crate::error::AppError;
+
+const CLEANUP_INTERVAL_SECS: u64 = 24 * 60 * 60;
+const COPY_BUF_BYTES: usize = 64 * 1024;
+
+pub fn versions_dir(data_dir: &str) -> PathBuf {
+    Path::new(data_dir).join("versions")
+}
+
+/// Snapshots the current content of `resolved` before it is overwritten.
+/// No-op when the file doesn't exist or its content equals the latest
+/// snapshot (identical saves don't create versions).
+pub async fn snapshot(
+    pool: &Pool,
+    data_dir: &str,
+    resolved: &Path,
+    rel_path: &str,
+    new_content_hash: Option<&str>,
+) -> Result<(), AppError> {
+    match tokio::fs::metadata(resolved).await {
+        Ok(metadata) if metadata.is_file() => metadata,
+        _ => return Ok(()),
+    };
+
+    let dir = versions_dir(data_dir);
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(AppError::Io)?;
+
+    // Stream into a temp file while hashing, so large files never sit in
+    // memory.
+    let tmp = dir.join(format!(".tmp-{}", uuid::Uuid::new_v4()));
+    let (hash, size) = match copy_and_hash(resolved, &tmp).await {
+        Ok(result) => result,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e);
+        }
+    };
+
+    if version_repo::latest_hash(pool, rel_path).await?.as_deref() == Some(hash.as_str())
+        || new_content_hash == Some(hash.as_str())
+    {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Ok(());
+    }
+
+    let stored = dir.join(&hash);
+    if !tokio::fs::try_exists(&stored).await.unwrap_or(false) {
+        tokio::fs::rename(&tmp, &stored)
+            .await
+            .map_err(AppError::Io)?;
+    } else {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+
+    version_repo::insert(pool, rel_path, &hash, size as i64).await?;
+    Ok(())
+}
+
+/// Restores version `id` over its path. The current content is snapshotted
+/// first, so a restore is itself undoable. Returns the affected path.
+pub async fn restore(
+    pool: &Pool,
+    data_dir: &str,
+    canonical_root: &Path,
+    id: i64,
+) -> Result<String, AppError> {
+    let entry = version_repo::find(pool, id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Version not found".into()))?;
+
+    let source = versions_dir(data_dir).join(&entry.content_hash);
+    if !tokio::fs::try_exists(&source).await.unwrap_or(false) {
+        return Err(AppError::NotFound("Version payload is missing".into()));
+    }
+
+    let target = crate::services::file_ops::safe_resolve(canonical_root, &entry.path)?;
+
+    if let Some(parent) = target.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(AppError::Io)?;
+    }
+
+    // Keep the content being replaced.
+    snapshot(pool, data_dir, &target, &entry.path, None).await?;
+
+    let tmp = target.with_file_name(format!(".rustyfile_tmp_{}", uuid::Uuid::new_v4()));
+    tokio::fs::copy(&source, &tmp).await.map_err(AppError::Io)?;
+    tokio::fs::rename(&tmp, &target)
+        .await
+        .map_err(AppError::Io)?;
+
+    Ok(entry.path)
+}
+
+/// Removes version rows and payload blobs according to the retention policy.
+/// `max_per_file = 0` and `retention_days = 0` each disable their limit.
+pub async fn prune(
+    pool: &Pool,
+    data_dir: &str,
+    max_per_file: u32,
+    retention_days: u64,
+) -> Result<usize, AppError> {
+    let mut removed_hashes = Vec::new();
+
+    if retention_days > 0 {
+        let cutoff = chrono::Utc::now().timestamp() - (retention_days * 86_400) as i64;
+        removed_hashes.extend(version_repo::delete_older_than(pool, cutoff).await?);
+    }
+
+    if max_per_file > 0 {
+        let paths = version_repo::distinct_paths(pool).await?;
+        for path in paths {
+            removed_hashes.extend(version_repo::trim_path(pool, &path, max_per_file).await?);
+        }
+    }
+
+    let referenced: std::collections::HashSet<String> = version_repo::referenced_hashes(pool)
+        .await?
+        .into_iter()
+        .collect();
+
+    let mut removed_blobs = 0;
+    for hash in removed_hashes {
+        if referenced.contains(&hash) {
+            continue;
+        }
+        let blob = versions_dir(data_dir).join(&hash);
+        if tokio::fs::remove_file(&blob).await.is_ok() {
+            removed_blobs += 1;
+        }
+    }
+
+    Ok(removed_blobs)
+}
+
+/// Spawns the daily retention task.
+pub fn spawn_cleanup_task(
+    pool: Pool,
+    data_dir: String,
+    max_per_file: u32,
+    retention_days: u64,
+    shutdown: CancellationToken,
+) {
+    if max_per_file == 0 && retention_days == 0 {
+        return;
+    }
+
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(CLEANUP_INTERVAL_SECS));
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => {
+                    tracing::info!("Version cleanup task shutting down");
+                    break;
+                }
+                _ = interval.tick() => {
+                    match prune(&pool, &data_dir, max_per_file, retention_days).await {
+                        Ok(0) => {}
+                        Ok(count) => tracing::info!(count, "Pruned old file versions"),
+                        Err(e) => tracing::warn!("Version cleanup error: {e}"),
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Copies `source` to `destination` while hashing. Returns (hex hash, bytes).
+async fn copy_and_hash(source: &Path, destination: &Path) -> Result<(String, u64), AppError> {
+    let mut src = tokio::fs::File::open(source).await.map_err(AppError::Io)?;
+    let mut dst = tokio::fs::File::create(destination)
+        .await
+        .map_err(AppError::Io)?;
+
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; COPY_BUF_BYTES];
+    let mut total = 0u64;
+
+    loop {
+        let read = src.read(&mut buf).await.map_err(AppError::Io)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+        dst.write_all(&buf[..read]).await.map_err(AppError::Io)?;
+        total += read as u64;
+    }
+
+    dst.flush().await.map_err(AppError::Io)?;
+    dst.sync_all().await.map_err(AppError::Io)?;
+
+    Ok((hasher.finalize().to_hex().to_string(), total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_dir_lives_under_the_data_dir() {
+        assert_eq!(
+            versions_dir("C:/data"),
+            Path::new("C:/data").join("versions"),
+        );
+    }
+}

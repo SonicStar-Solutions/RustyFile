@@ -25,6 +25,12 @@ pub enum AppError {
     #[error("Upload offset mismatch")]
     UploadConflict,
 
+    #[error("Precondition failed: {0}")]
+    PreconditionFailed(String),
+
+    #[error("Checksum mismatch")]
+    ChecksumMismatch,
+
     #[error("Setup required")]
     SetupRequired,
 
@@ -89,6 +95,8 @@ impl From<std::sync::Arc<Self>> for AppError {
                 Self::Conflict(msg) => Self::Conflict(msg.clone()),
                 Self::UploadNotFound(msg) => Self::UploadNotFound(msg.clone()),
                 Self::UploadConflict => Self::UploadConflict,
+                Self::PreconditionFailed(msg) => Self::PreconditionFailed(msg.clone()),
+                Self::ChecksumMismatch => Self::ChecksumMismatch,
                 Self::SetupRequired => Self::SetupRequired,
                 Self::SetupExpired => Self::SetupExpired,
                 Self::TooManyRequests(msg) => Self::TooManyRequests(msg.clone()),
@@ -146,6 +154,11 @@ impl IntoResponse for AppError {
             Self::Conflict(msg) => (StatusCode::CONFLICT, msg),
             Self::UploadNotFound(msg) => (StatusCode::NOT_FOUND, msg),
             Self::UploadConflict => (StatusCode::CONFLICT, "Upload offset mismatch".into()),
+            Self::PreconditionFailed(msg) => (StatusCode::PRECONDITION_FAILED, msg),
+            Self::ChecksumMismatch => (
+                StatusCode::from_u16(460).expect("460 is a valid status code"),
+                "Checksum mismatch".into(),
+            ),
             Self::SetupRequired => (StatusCode::PRECONDITION_REQUIRED, "Setup required".into()),
             Self::SetupExpired => (
                 StatusCode::GONE,

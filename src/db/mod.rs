@@ -1,5 +1,7 @@
-pub mod share_repo;
+pub mod token_repo;
+pub mod trash_repo;
 pub mod user_repo;
+pub mod version_repo;
 
 use deadpool_sqlite::{Config, Pool, PoolConfig, Runtime};
 use rand::RngCore;
@@ -119,6 +121,69 @@ pub async fn run_migrations(pool: &Pool) -> anyhow::Result<()> {
             conn.execute_batch(include_str!("../../migrations/V5__content_fts.sql"))?;
             conn.execute(
                 "INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', 5)",
+                [],
+            )?;
+        }
+
+        if current_version < 6 {
+            tracing::info!("Applying migration V6: remove share links");
+            conn.execute_batch(include_str!("../../migrations/V6__drop_shares.sql"))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', 6)",
+                [],
+            )?;
+        }
+
+        if current_version < 7 {
+            tracing::info!("Applying migration V7: personal API tokens");
+            conn.execute_batch(include_str!("../../migrations/V7__api_tokens.sql"))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', 7)",
+                [],
+            )?;
+        }
+
+        if current_version < 8 {
+            tracing::info!("Applying migration V8: change journal");
+            conn.execute_batch(include_str!("../../migrations/V8__changes.sql"))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', 8)",
+                [],
+            )?;
+        }
+
+        if current_version < 9 {
+            tracing::info!("Applying migration V9: trash");
+            conn.execute_batch(include_str!("../../migrations/V9__trash.sql"))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', 9)",
+                [],
+            )?;
+        }
+
+        if current_version < 10 {
+            tracing::info!("Applying migration V10: file versions");
+            conn.execute_batch(include_str!("../../migrations/V10__file_versions.sql"))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', 10)",
+                [],
+            )?;
+        }
+
+        if current_version < 11 {
+            tracing::info!("Applying migration V11: favorites");
+            conn.execute_batch(include_str!("../../migrations/V11__favorites.sql"))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', 11)",
+                [],
+            )?;
+        }
+
+        if current_version < 12 {
+            tracing::info!("Applying migration V12: two-factor authentication");
+            conn.execute_batch(include_str!("../../migrations/V12__two_factor.sql"))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', 12)",
                 [],
             )?;
         }

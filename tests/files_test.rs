@@ -174,3 +174,251 @@ async fn path_traversal_blocked() {
         "Path traversal should be blocked with 200/403/404, got: {status}"
     );
 }
+
+#[tokio::test]
+async fn directory_listing_paginates_without_duplicates() {
+    let app = TestApp::spawn().await;
+    let token = app.create_admin().await;
+
+    for i in 0..25 {
+        app.write_file(&format!("file{i:02}.txt"), b"x");
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut cursor: Option<String> = None;
+
+    loop {
+        let url = match &cursor {
+            Some(c) => app.url(&format!("/api/fs?limit=10&cursor={c}")),
+            None => app.url("/api/fs?limit=10"),
+        };
+
+        let resp = app
+            .client
+            .get(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("Failed to send paged listing request");
+        assert_eq!(resp.status(), 200);
+
+        let body: serde_json::Value = resp.json().await.expect("Failed to parse listing");
+        assert_eq!(body["total"], 25);
+
+        for item in body["items"].as_array().expect("items array") {
+            let name = item["name"].as_str().unwrap().to_string();
+            assert!(seen.insert(name), "duplicate item across pages");
+        }
+
+        match body["next_cursor"].as_str() {
+            Some(next) => cursor = Some(next.to_string()),
+            None => break,
+        }
+    }
+
+    assert_eq!(seen.len(), 25, "every file should appear exactly once");
+}
+
+#[tokio::test]
+async fn pagination_cursor_is_bound_to_the_request() {
+    let app = TestApp::spawn().await;
+    let token = app.create_admin().await;
+
+    for i in 0..5 {
+        app.write_file(&format!("f{i}.txt"), b"x");
+    }
+
+    let resp = app
+        .client
+        .get(app.url("/api/fs?limit=2"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("Failed to send listing request");
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let cursor = body["next_cursor"].as_str().unwrap().to_string();
+
+    // Same cursor with a different sort order is rejected.
+    let resp = app
+        .client
+        .get(app.url(&format!("/api/fs?limit=2&sort=size&cursor={cursor}")))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("Failed to send mismatched cursor request");
+    assert_eq!(resp.status(), 400);
+
+    // Garbage cursor is rejected.
+    let resp = app
+        .client
+        .get(app.url("/api/fs?limit=2&cursor=not-a-cursor"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("Failed to send invalid cursor request");
+    assert_eq!(resp.status(), 400);
+}
+
+#[tokio::test]
+async fn conditional_saves_use_etags() {
+    let app = TestApp::spawn().await;
+    let token = app.create_admin().await;
+
+    let resp = app
+        .client
+        .put(app.url("/api/fs/c.txt"))
+        .bearer_auth(&token)
+        .body("one")
+        .send()
+        .await
+        .expect("Failed to save");
+    assert_eq!(resp.status(), 200);
+    let etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .expect("save response should carry an ETag")
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    // Matching If-Match succeeds.
+    let resp = app
+        .client
+        .put(app.url("/api/fs/c.txt"))
+        .bearer_auth(&token)
+        .header(reqwest::header::IF_MATCH, &etag)
+        .body("two")
+        .send()
+        .await
+        .expect("Failed to save");
+    assert_eq!(resp.status(), 200);
+
+    // Stale If-Match is rejected.
+    let resp = app
+        .client
+        .put(app.url("/api/fs/c.txt"))
+        .bearer_auth(&token)
+        .header(reqwest::header::IF_MATCH, &etag)
+        .body("three")
+        .send()
+        .await
+        .expect("Failed to save");
+    assert_eq!(resp.status(), 412);
+
+    // File info exposes the current validator.
+    let resp = app
+        .client
+        .get(app.url("/api/fs/c.txt"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("Failed to get file info");
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(body["etag"].is_string());
+
+    assert_eq!(
+        std::fs::read_to_string(app.root_dir.path().join("c.txt")).unwrap(),
+        "two"
+    );
+}
+
+#[tokio::test]
+async fn if_none_match_creates_only() {
+    let app = TestApp::spawn().await;
+    let token = app.create_admin().await;
+
+    let resp = app
+        .client
+        .put(app.url("/api/fs/once.txt"))
+        .bearer_auth(&token)
+        .header(reqwest::header::IF_NONE_MATCH, "*")
+        .body("first")
+        .send()
+        .await
+        .expect("Failed to save");
+    assert_eq!(resp.status(), 200);
+
+    let resp = app
+        .client
+        .put(app.url("/api/fs/once.txt"))
+        .bearer_auth(&token)
+        .header(reqwest::header::IF_NONE_MATCH, "*")
+        .body("second")
+        .send()
+        .await
+        .expect("Failed to save");
+    assert_eq!(resp.status(), 412);
+}
+
+#[tokio::test]
+async fn rename_and_delete_honor_if_match() {
+    let app = TestApp::spawn().await;
+    let token = app.create_admin().await;
+    app.write_file("r.txt", b"content");
+
+    let resp = app
+        .client
+        .get(app.url("/api/fs/r.txt"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("Failed to get file info");
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let etag = body["etag"].as_str().unwrap().to_string();
+
+    // Stale validator blocks the rename.
+    let resp = app
+        .client
+        .patch(app.url("/api/fs/r.txt"))
+        .bearer_auth(&token)
+        .header(reqwest::header::IF_MATCH, "\"stale\"")
+        .json(&serde_json::json!({ "destination": "r2.txt" }))
+        .send()
+        .await
+        .expect("Failed to rename");
+    assert_eq!(resp.status(), 412);
+
+    // Matching validator allows it.
+    let resp = app
+        .client
+        .patch(app.url("/api/fs/r.txt"))
+        .bearer_auth(&token)
+        .header(reqwest::header::IF_MATCH, &etag)
+        .json(&serde_json::json!({ "destination": "r2.txt" }))
+        .send()
+        .await
+        .expect("Failed to rename");
+    assert_eq!(resp.status(), 200);
+
+    // Stale validator blocks the delete.
+    let resp = app
+        .client
+        .delete(app.url("/api/fs/r2.txt"))
+        .bearer_auth(&token)
+        .header(reqwest::header::IF_MATCH, "\"stale\"")
+        .send()
+        .await
+        .expect("Failed to delete");
+    assert_eq!(resp.status(), 412);
+
+    // Matching validator allows it.
+    let resp = app
+        .client
+        .get(app.url("/api/fs/r2.txt"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("Failed to get file info");
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let etag = body["etag"].as_str().unwrap().to_string();
+
+    let resp = app
+        .client
+        .delete(app.url("/api/fs/r2.txt"))
+        .bearer_auth(&token)
+        .header(reqwest::header::IF_MATCH, &etag)
+        .send()
+        .await
+        .expect("Failed to delete");
+    assert_eq!(resp.status(), 200);
+}

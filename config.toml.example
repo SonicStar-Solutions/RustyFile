@@ -20,6 +20,18 @@ log_format = "pretty"    # "pretty" or "json"
 # Authentication
 jwt_expiry_hours = 2
 min_password_length = 10
+# Default lifetime in days for newly created API tokens (0 = never expires).
+api_token_expiry_days = 0
+
+# Days to keep the delta-sync change journal (0 = keep forever).
+changes_retention_days = 30
+
+# Days to keep trashed items before permanent deletion (0 = keep forever).
+trash_retention_days = 30
+
+# File version history: max versions per file (0 = unlimited) and days to keep.
+max_versions_per_file = 10
+version_retention_days = 90
 
 # Setup wizard timeout (minutes)
 setup_timeout_minutes = 5

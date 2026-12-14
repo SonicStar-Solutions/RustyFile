@@ -2,7 +2,7 @@
   <img src="assets/banner.png" alt="RustyFile" width="500" />
 </p>
 
-<p align="center">A fast, lightweight, self-hosted file browser built in Rust.</p>
+<p align="center">A fast, lightweight, self-hosted personal file drive built in Rust.</p>
 
 <p align="center">
   <a href="https://github.com/zaakirio/RustyFile/actions/workflows/ci.yml"><img src="https://github.com/zaakirio/RustyFile/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
@@ -31,18 +31,28 @@ Most self-hosted file browsers are written in Go or PHP. RustyFile takes a diffe
 
 ## Features
 
-- **File browsing** -- navigate directories, view metadata, sort by name/size/date/type
-- **Resumable uploads** -- TUS 1.0.0 protocol with drag-and-drop, progress tracking, and automatic cleanup of expired uploads
-- **Filename search** -- SQLite-powered indexed filename search with filters (type, size, date range, path scope)
+- **File browsing** -- navigate directories, view metadata, sort by name/size/date/type, cursor pagination for large directories
+- **Resumable uploads** -- TUS 1.0.0 protocol with drag-and-drop, progress tracking, chunk checksums (`sha256`), and automatic cleanup of expired uploads
+- **Search** -- SQLite FTS5 full-text search over file names and contents, including extracted text from PDF, DOCX, PPTX and XLSX, with filters (type, size, date range, path scope)
 - **Video streaming** -- HLS adaptive streaming with on-the-fly transcoding, plus direct MP4/WebM via HTTP Range requests
-- **Thumbnail generation** -- on-demand JPEG thumbnails for images (PNG, JPEG, WebP) with disk caching
+- **Thumbnails** -- on-demand JPEG thumbnails at 64/128/256/300/512 px for images (PNG, JPEG, WebP) with disk caching
 - **In-browser text editing** -- edit code and config files, saved atomically
+- **Personal API tokens** -- long-lived, revocable bearer tokens for mobile and third-party clients (stored hashed)
+- **Delta sync** -- a persisted change journal (`/api/changes?since=`) so a mobile client can catch up after being offline
+- **Trash + restore** -- deletes are recoverable, with configurable retention
+- **Version history** -- the previous content of every overwritten file is snapshotted, downloadable and restorable
+- **Favorites + Recent** -- server-side starred paths and a recent-files feed
+- **Two-factor authentication** -- TOTP with one-time recovery codes, plus password change
+- **Conditional writes** -- `If-Match` / `If-None-Match` with ETags prevent silent overwrites from multiple devices
+- **Archive tools** -- stream a selection as ZIP, extract ZIP/TAR.GZ on the server
+- **OpenAPI contract** -- machine-readable spec at `/api/openapi.json`, guarded by a snapshot test
 - **Authentication** -- JWT (HS256) + Argon2id password hashing, HttpOnly cookie and Bearer token support
-- **File watching** -- filesystem changes at the root level automatically update the search index and invalidate directory caches
+- **File watching** -- filesystem changes update the search index, invalidate directory caches, feed SSE events and the change journal
 - **Rate limiting** -- per-IP login throttling (10 attempts / 15 minutes) via token bucket
 - **Caching** -- ETag conditional requests (304 Not Modified), LRU directory listing cache with TTL, immutable thumbnail cache
 - **Security headers** -- CSP, X-Content-Type-Options, X-Frame-Options, restrictive CORS
-- **Zero-config onboarding** -- first visit creates the admin account, no config files needed
+- **Zero-config onboarding** -- first visit creates the owner account, no config files needed
+- **Installable PWA** -- the web UI can be installed with an offline shell
 
 ## Quick Start
 
@@ -51,17 +61,18 @@ Most self-hosted file browsers are written in Go or PHP. RustyFile takes a diffe
 ```bash
 curl -fsSL https://github.com/zaakirio/RustyFile/releases/latest/download/rustyfile-linux-amd64.tar.gz | tar xz
 ./rustyfile --root ./my-files --port 8080
-# Visit http://localhost:8080 to create your admin account
+# Visit http://localhost:8080 to create your owner account
 ```
 
 ### Docker
 
 ```bash
 docker run -d \
-  -p 8080:80 \
+  -p 3060:3060 \
   -v /path/to/your/files:/data \
   -v rustyfile_data:/config \
   rustyfile:latest
+# Visit http://localhost:3060
 ```
 
 ### Docker Compose
@@ -71,7 +82,7 @@ services:
   rustyfile:
     image: rustyfile:latest
     ports:
-      - "8080:80"
+      - "3060:3060"
     volumes:
       - ./files:/data
       - rustyfile_data:/config
@@ -89,6 +100,18 @@ cd RustyFile
 make build
 ./target/release/rustyfile --root ./test-data --port 8080
 ```
+
+## Mobile / API Clients
+
+RustyFile is a single-owner drive designed to back a custom mobile app (the reference client is Kotlin Multiplatform).
+
+1. Open the web UI and go to **Settings → API Tokens**, create a token and copy it (it is shown once).
+2. Send it on every request: `Authorization: Bearer rf_…`.
+3. Generate the client from the OpenAPI document at `GET /api/openapi.json`.
+4. Sync incrementally: keep the last change id and call `GET /api/changes?since=<cursor>`; when the response has `reset: true`, re-list the tree and continue from `next_cursor`.
+5. Upload large files with TUS (`/api/tus`) for resumability; send `If-Match` with the ETag from file info when saving edits.
+
+API tokens can browse and modify files, but cannot mint new tokens, change the password, or manage 2FA -- those require a web session (JWT).
 
 ## Configuration
 
@@ -121,10 +144,17 @@ CLI flags  >  Environment variables (RUSTYFILE_*)  >  config.toml  >  Defaults
 | `--secure-cookie` | `RUSTYFILE_SECURE_COOKIE` | `true` | Set Secure flag on auth cookies (disable for HTTP dev) |
 | `--blocked-upload-extensions` | `RUSTYFILE_BLOCKED_UPLOAD_EXTENSIONS` | `.php,.phtml,...` | Blocked upload extensions (comma-separated) |
 | `--api-rate-limit` | `RUSTYFILE_API_RATE_LIMIT` | `60` | Max requests per IP per minute for expensive endpoints (search, thumbs, HLS) |
+| `--api-token-expiry-days` | `RUSTYFILE_API_TOKEN_EXPIRY_DAYS` | `0` | Default lifetime for new API tokens (0 = never) |
+| `--changes-retention-days` | `RUSTYFILE_CHANGES_RETENTION_DAYS` | `30` | Days to keep the delta-sync change journal (0 = forever) |
+| `--trash-retention-days` | `RUSTYFILE_TRASH_RETENTION_DAYS` | `30` | Days to keep trashed items (0 = forever) |
+| `--max-versions-per-file` | `RUSTYFILE_MAX_VERSIONS_PER_FILE` | `10` | Maximum versions kept per file (0 = unlimited) |
+| `--version-retention-days` | `RUSTYFILE_VERSION_RETENTION_DAYS` | `90` | Days to keep file versions (0 = forever) |
 
 See [`config.toml.example`](config.toml.example) for a full example.
 
 ## API Reference
+
+The authoritative contract is the OpenAPI document served at `GET /api/openapi.json` (authenticated). A snapshot is committed at `tests/fixtures/openapi.json`.
 
 ### Public Endpoints
 
@@ -132,34 +162,66 @@ See [`config.toml.example`](config.toml.example) for a full example.
 |--------|------|-------------|
 | `GET` | `/api/health` | Health check |
 | `GET` | `/api/setup/status` | Setup required? `{ setup_required: bool }` |
-| `POST` | `/api/setup/admin` | Create initial admin (first run only) |
-| `POST` | `/api/auth/login` | Login with username/password |
+| `POST` | `/api/setup/admin` | Create initial owner account (first run only) |
+| `POST` | `/api/auth/login` | Login with username/password (+ `otp` or `recovery_code` when 2FA is enabled) |
 | `POST` | `/api/auth/logout` | Logout (clears HttpOnly cookie) |
 | `POST` | `/api/auth/refresh` | Refresh JWT token |
 
-### Protected Endpoints (require `Authorization: Bearer <token>`)
+### Protected Endpoints
+
+Authenticate with `Authorization: Bearer <session-jwt-or-rf_token>` (or the web session cookie).
 
 #### File Operations
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `GET` | `/api/fs` | List root directory |
-| `GET` | `/api/fs/{path}` | List directory or get file info |
+| `GET` | `/api/fs` | List root directory (`limit` + `cursor` for pagination) |
+| `GET` | `/api/fs/{path}` | List directory or get file info (includes `etag`) |
 | `GET` | `/api/fs/{path}?content=true` | Get file info with text content |
-| `PUT` | `/api/fs/{path}` | Save file content |
+| `PUT` | `/api/fs/{path}` | Save file content (honors `If-Match` / `If-None-Match`) |
 | `POST` | `/api/fs/{path}` | Create directory (`{"type":"directory"}`) |
-| `DELETE` | `/api/fs/{path}` | Delete file or directory |
+| `DELETE` | `/api/fs/{path}` | Move to trash (or `?permanent=true` to delete forever) |
 | `PATCH` | `/api/fs/{path}` | Rename/move (`{"destination":"new/path"}`) |
-| `GET` | `/api/fs/download/{path}` | Download file (supports Range requests) |
+| `GET` | `/api/fs/download/{path}` | Download file (Range requests, ETag) |
 | `GET` | `/api/fs/download/{path}?inline=true` | View file inline in browser |
 
-#### Search
+Listing pagination: `GET /api/fs?limit=100&cursor=<next_cursor>`; responses include `next_cursor` and `total`.
+
+Conditional writes: send `If-Match: <etag>` to overwrite only the version you last saw (412 otherwise), or `If-None-Match: *` for create-only.
+
+#### Auth, Tokens & Two-Factor
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `GET` | `/api/fs/search?q=...` | Filename search |
+| `POST` | `/api/auth/password` | Change password (`{ current_password, new_password, revoke_tokens? }`, web session only) |
+| `GET` | `/api/auth/2fa/status` | `{ enabled: bool }` |
+| `POST` | `/api/auth/2fa/setup` | Start TOTP setup (returns secret + `otpauth://` URI) |
+| `POST` | `/api/auth/2fa/enable` | Confirm a code; returns recovery codes once |
+| `POST` | `/api/auth/2fa/disable` | Disable (password + TOTP or recovery code) |
+| `GET` | `/api/tokens` | List API tokens (prefix only) |
+| `POST` | `/api/tokens` | Create a token; plaintext returned once |
+| `DELETE` | `/api/tokens/{id}` | Revoke a token |
 
-Search supports these query parameters: `q` (query), `type` (file/dir/image/video/audio/document), `min_size`, `max_size`, `after`, `before`, `path` (scope to directory), `limit` (default 50), `offset`.
+#### Search, Sync & Organization
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET` | `/api/fs/search?q=...` | Filename/content search |
+| `GET` | `/api/changes?since=<cursor>` | Delta-sync journal page |
+| `GET` | `/api/trash` | List trashed items |
+| `POST` | `/api/trash/{id}/restore` | Restore (`?rename=true` on conflict) |
+| `DELETE` | `/api/trash/{id}` | Permanently delete a trashed item |
+| `GET` | `/api/versions?path=...` | Version history of a path |
+| `GET` | `/api/versions/{id}/download` | Download a version |
+| `POST` | `/api/versions/{id}/restore` | Restore a version |
+| `GET` | `/api/favorites` | List starred paths |
+| `PUT` | `/api/favorites/{path}` | Star a path |
+| `DELETE` | `/api/favorites/{path}` | Unstar a path |
+| `GET` | `/api/recent` | Recently changed existing paths |
+| `GET` | `/api/system/stats` | Storage usage (root, trash, versions, thumbnails, DB) |
+| `GET` | `/api/openapi.json` | OpenAPI document |
+
+Search supports these query parameters: `q` (query), `scope` (names/content/both), `type` (file/dir/image/video/audio/document), `min_size`, `max_size`, `after`, `before`, `path` (scope to directory), `limit` (default 50), `offset`.
 
 #### TUS Resumable Uploads
 
@@ -168,23 +230,37 @@ Search supports these query parameters: `q` (query), `type` (file/dir/image/vide
 | `OPTIONS` | `/api/tus/` | TUS capability discovery |
 | `POST` | `/api/tus/` | Create upload (`Upload-Length` + `Upload-Metadata` headers) |
 | `HEAD` | `/api/tus/{id}` | Query upload offset |
-| `PATCH` | `/api/tus/{id}` | Append chunk (`Content-Type: application/offset+octet-stream`) |
+| `PATCH` | `/api/tus/{id}` | Append chunk (`Content-Type: application/offset+octet-stream`, optional `Upload-Checksum: sha256 <base64>`) |
 | `DELETE` | `/api/tus/{id}` | Cancel and delete upload |
 
-Upload metadata is base64-encoded in the `Upload-Metadata` header with `filename` and `destination` keys.
+Upload metadata is base64-encoded in the `Upload-Metadata` header with `filename` and `destination` keys. A checksum mismatch returns `460 Checksum Mismatch` and rolls the upload back to its previous offset.
 
 #### Thumbnails
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `GET` | `/api/thumbs/{path}` | Get image thumbnail (JPEG, max 300px, cached) |
+| `GET` | `/api/thumbs/{path}?size=64\|128\|256\|300\|512` | Image thumbnail (JPEG, cached) |
 
 #### HLS Video Streaming
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `GET` | `/api/hls/playlist/{path}` | Get M3U8 playlist for video |
-| `GET` | `/api/hls/segment/{key}/{index}` | Get individual `.ts` segment |
+| `GET` | `/api/hls/playlist/{path}` | M3U8 playlist for a video |
+| `GET` | `/api/hls/segment/{key}/{index}` | Individual `.ts` segment |
+
+#### Archives
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `POST` | `/api/archive/download` | Stream selected paths as ZIP (`{"paths": [...]}`) |
+| `GET` | `/api/archive/download?path=...` | Stream one path as ZIP |
+| `POST` | `/api/archive/extract` | Extract a ZIP/TAR.GZ on the server |
+
+#### Events
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET` | `/api/events` | Server-Sent Events stream of filesystem changes |
 
 ### Video Streaming
 
@@ -201,10 +277,16 @@ For adaptive streaming, the HLS endpoints transcode video into segments on deman
 ### Authentication Flow
 
 ```
-1. POST /api/setup/admin   -- First run: create admin, get JWT
+Web UI:
+1. POST /api/setup/admin   -- First run: create owner, get JWT
 2. POST /api/auth/login    -- Subsequent: login, get JWT
-3. Authorization: Bearer <token>   (or HttpOnly cookie)
+3. Cookie or Authorization: Bearer <jwt>
 4. POST /api/auth/refresh  -- Renew before expiry
+
+Mobile / API clients:
+1. Create a token in Settings (web UI)
+2. Authorization: Bearer rf_<token>  (no expiry by default)
+3. Revoke with DELETE /api/tokens/{id} when the device is lost
 ```
 
 ### Error Format
@@ -219,15 +301,17 @@ All errors return `{ "error": "message" }`.
 | 404 | Resource doesn't exist |
 | 409 | Resource already exists |
 | 410 | Setup timeout elapsed |
+| 412 | Precondition failed (`If-Match` / `If-None-Match`) |
+| 460 | TUS checksum mismatch |
 | 500 | Server error |
 
 ## Architecture
 
 ```
 src/
-  main.rs                  -- config, logging, DB, filesystem watcher, server startup
+  main.rs                  -- config, logging, DB, background tasks, server startup
   lib.rs                   -- library root
-  config.rs                -- layered config (Figment + Clap), 19 options
+  config.rs                -- layered config (Figment + Clap)
   error.rs                 -- AppError -> HTTP response mapping
   state.rs                 -- shared state (DB pool, config, JWT secret, rate limiter, caches)
   frontend.rs              -- SPA static file serving (rust-embed)
@@ -235,26 +319,46 @@ src/
     mod.rs                 -- router assembly, middleware stack, CORS
     health.rs              -- health check
     setup.rs               -- first-run onboarding
-    auth.rs                -- JWT login/logout/refresh with rate limiting
+    auth.rs                -- JWT login/logout/refresh, password change, TOTP 2FA
+    tokens.rs              -- personal API token management
     files.rs               -- file CRUD (browse, edit, create, delete, rename)
     download.rs            -- streaming downloads + Range requests + ETag
-    search.rs              -- filename search endpoint
+    search.rs              -- filename/content search endpoint
+    changes.rs             -- delta-sync change feed
+    trash.rs               -- trash list/restore/purge
+    versions.rs            -- version history list/download/restore
+    favorites.rs           -- favorites + recent
+    system.rs              -- storage statistics
     tus.rs                 -- TUS 1.0.0 resumable upload protocol
     hls.rs                 -- HLS video streaming (playlist + segments)
     thumbs.rs              -- thumbnail generation endpoint
+    archive.rs             -- ZIP download and extraction
+    events.rs              -- SSE filesystem events
+    openapi.rs             -- OpenAPI document
     middleware/
       mod.rs               -- middleware registry
-      auth.rs              -- JWT validation middleware
+      auth.rs              -- JWT / API-token validation
+      csrf.rs              -- same-origin enforcement
+      rate_limit.rs       -- per-IP throttling
   db/
-    mod.rs                 -- SQLite pool, migrations (3 versions), interact() helper
-    user_repo.rs           -- user CRUD queries
+    mod.rs                 -- SQLite pool, migrations, interact() helper
+    user_repo.rs           -- users, 2FA state, recovery codes
+    token_repo.rs          -- API tokens
+    trash_repo.rs          -- trashed items
+    version_repo.rs        -- version history metadata
   services/
     mod.rs                 -- service registry
     file_ops.rs            -- path resolution, dir listing, atomic writes
     cache.rs               -- Moka LRU directory listing cache with TTL
-    search_index.rs        -- SQLite indexed filename search with incremental updates
-    thumbnail.rs           -- image thumbnail generation with disk caching
-    transcoder.rs          -- FFmpeg-based HLS video transcoding
+    search_index.rs        -- SQLite indexed filename/content search
+    change_log.rs          -- persisted change journal
+    extract.rs             -- PDF/OOXML text extraction
+    thumbnail.rs           -- image thumbnails with disk caching
+    transcoder.rs          -- FFmpeg-based HLS transcoding
+    trash.rs               -- trash payload moves/restores/retention
+    versions.rs            -- version snapshots/retention
+    watcher.rs             -- debounced filesystem watcher
+    archive.rs             -- ZIP/TAR helpers
 
 frontend/                  -- React 19 + TypeScript + Vite + Tailwind CSS SPA
 ```
@@ -266,12 +370,16 @@ frontend/                  -- React 19 + TypeScript + Vite + Tailwind CSS SPA
 | Web framework | Axum 0.8 | Tower middleware, Tokio-native |
 | Database | SQLite (rusqlite, bundled) | Zero-dependency, single-file, indexed search |
 | Auth | JWT (HS256) + Argon2id | Stateless tokens, modern password hashing |
+| Mobile auth | Personal API tokens | Long-lived, revocable, hashed at rest |
+| 2FA | TOTP (`totp-rs`) | Standard authenticator apps |
+| API contract | `utoipa` | Generated OpenAPI guarded by a snapshot test |
 | Config | Figment + Clap | Layered: CLI > env > file > defaults |
 | Logging | tracing | Structured, async-aware, JSON output |
 | File I/O | tokio::fs + notify | Async non-blocking I/O with filesystem watching |
 | Caching | Moka + blake3 | LRU with TTL for listings, content-hashed thumbnails |
-| Rate limiting | Governor | Token-bucket per-IP login throttling |
+| Rate limiting | Governor | Token-bucket per-IP throttling |
 | Image processing | image | Thumbnail generation with concurrency control |
+| Checksums | sha2 + blake3 | TUS chunk verification, content-addressed versions |
 | Frontend | React 19, Vite, Tailwind CSS | Embedded SPA via rust-embed, HLS.js + tus-js-client |
 
 ### Security
@@ -285,9 +393,12 @@ frontend/                  -- React 19 + TypeScript + Vite + Tailwind CSS SPA
 - Explicit CORS method/header allowlist
 - Client IP logging via X-Forwarded-For / X-Real-IP with trusted proxy validation
 - HttpOnly, SameSite=Strict auth cookies with optional Secure flag
-- Per-IP rate limiting on login (10 attempts / 15 minutes) and expensive API endpoints (60 requests / minute)
+- Per-IP rate limiting on login (10 attempts / 15 minutes) and expensive API endpoints
 - Argon2 DoS protection via max password length (128)
 - Constant-time password verification (dummy hash fallback on missing user)
+- API tokens carry 256 bits of entropy, are stored only as blake3 hashes, and are revocable; they cannot mint tokens or change credentials
+- TOTP two-factor authentication with one-time recovery codes hashed with Argon2
+- Optimistic concurrency via ETag + `If-Match`, and sha256 TUS chunk checksums
 
 ## Development
 
@@ -302,6 +413,8 @@ make docker       # Docker image (single arch)
 make docker-multi # Docker image (amd64 + arm64)
 make clean        # remove all build artifacts
 ```
+
+OpenAPI snapshot: after an intentional API change, regenerate it with `cargo test openapi_write_snapshot -- --ignored`.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines on adding endpoints and writing tests.
 
@@ -329,14 +442,15 @@ server {
 
 ### Production Checklist
 
-- [ ] Set a strong admin password on first run
+- [ ] Set a strong owner password on first run
 - [ ] Configure TLS (directly or via reverse proxy)
 - [ ] Set `RUSTYFILE_ROOT` to the directory you want to serve
-- [ ] Ensure `RUSTYFILE_DATA_DIR` is on persistent storage
+- [ ] Ensure `RUSTYFILE_DATA_DIR` is on persistent storage (DB, trash, versions)
 - [ ] Set `RUSTYFILE_TRUSTED_PROXIES` to your reverse proxy IPs
 - [ ] Set `RUSTYFILE_CORS_ORIGINS` to your domain
 - [ ] Set `log_level` to `warn` for reduced noise
 - [ ] Set `log_format` to `json` for log aggregation
+- [ ] Create API tokens for each mobile device and enable 2FA on the web account
 
 ## License
 

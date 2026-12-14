@@ -1,0 +1,259 @@
+//! Trash service: moves deleted items into `<data_dir>/trash`, restores
+//! them, and purges expired entries. Keeps the payload on disk and the
+//! metadata in the `trash` table.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use deadpool_sqlite::Pool;
+use tokio_util::sync::CancellationToken;
+
+use crate::db::trash_repo::{self, TrashEntry};
+use crate::error::AppError;
+use crate::services::file_ops;
+
+const CLEANUP_INTERVAL_SECS: u64 = 24 * 60 * 60;
+
+/// Directory holding trashed payloads.
+pub fn trash_dir(data_dir: &str) -> PathBuf {
+    Path::new(data_dir).join("trash")
+}
+
+/// Moves `resolved` (a path inside the storage root) into the trash and
+/// records it. Returns the metadata row.
+pub async fn move_to_trash(
+    pool: &Pool,
+    data_dir: &str,
+    resolved: &Path,
+    rel_path: &str,
+) -> Result<TrashEntry, AppError> {
+    let dir = trash_dir(data_dir);
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(AppError::Io)?;
+
+    let metadata = tokio::fs::symlink_metadata(resolved)
+        .await
+        .map_err(|_| AppError::NotFound("Path not found".into()))?;
+    let is_dir = metadata.is_dir();
+    let size_bytes = if is_dir {
+        None
+    } else {
+        Some(metadata.len() as i64)
+    };
+
+    let basename = resolved
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "item".into());
+    let trashed_name = format!("{}_{}", uuid::Uuid::new_v4(), basename);
+    let destination = dir.join(&trashed_name);
+
+    move_path(resolved, &destination).await?;
+
+    match trash_repo::insert(pool, rel_path, &trashed_name, is_dir, size_bytes).await {
+        Ok(entry) => Ok(entry),
+        Err(e) => {
+            // Never lose the payload because the metadata write failed.
+            let _ = move_path(&destination, resolved).await;
+            Err(e)
+        }
+    }
+}
+
+/// Restores an entry. Returns the (possibly renamed) root-relative path.
+/// `rename` appends a suffix when the original path is occupied.
+pub async fn restore(
+    pool: &Pool,
+    data_dir: &str,
+    canonical_root: &Path,
+    id: i64,
+    rename: bool,
+) -> Result<String, AppError> {
+    let entry = trash_repo::find(pool, id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Trash entry not found".into()))?;
+
+    let source = trash_dir(data_dir).join(&entry.trashed_name);
+    if tokio::fs::symlink_metadata(&source).await.is_err() {
+        // Dangling row: payload was removed behind our back.
+        trash_repo::delete(pool, id).await?;
+        return Err(AppError::NotFound("Trashed item is missing on disk".into()));
+    }
+
+    let original = file_ops::safe_resolve(canonical_root, &entry.original_path)?;
+    let target = if tokio::fs::symlink_metadata(&original).await.is_ok() {
+        if !rename {
+            return Err(AppError::Conflict(format!(
+                "'{}' already exists",
+                entry.original_path
+            )));
+        }
+        unique_restore_path(&original).await?
+    } else {
+        original
+    };
+
+    if let Some(parent) = target.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(AppError::Io)?;
+    }
+
+    move_path(&source, &target).await?;
+    trash_repo::delete(pool, id).await?;
+
+    Ok(target
+        .strip_prefix(canonical_root)
+        .map(file_ops::relative_path_string)
+        .unwrap_or(entry.original_path))
+}
+
+/// Permanently deletes one trashed item.
+pub async fn purge(pool: &Pool, data_dir: &str, id: i64) -> Result<(), AppError> {
+    let entry = trash_repo::find(pool, id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Trash entry not found".into()))?;
+
+    remove_payload(data_dir, &entry).await?;
+    let _ = crate::db::version_repo::delete_for_path(pool, &entry.original_path).await;
+    trash_repo::delete(pool, id).await?;
+    Ok(())
+}
+
+/// Permanently deletes entries trashed before `cutoff_ts`. Returns the count.
+pub async fn purge_expired(pool: &Pool, data_dir: &str, cutoff_ts: i64) -> Result<usize, AppError> {
+    let entries = trash_repo::list_older_than(pool, cutoff_ts).await?;
+    let mut purged = 0;
+
+    for entry in entries {
+        if let Err(e) = remove_payload(data_dir, &entry).await {
+            tracing::warn!(id = entry.id, "Failed to remove trashed payload: {e}");
+            continue;
+        }
+        let _ = crate::db::version_repo::delete_for_path(pool, &entry.original_path).await;
+        trash_repo::delete(pool, entry.id).await?;
+        purged += 1;
+    }
+
+    Ok(purged)
+}
+
+/// Spawns the daily retention task. `retention_days = 0` keeps entries forever.
+pub fn spawn_cleanup_task(
+    pool: Pool,
+    data_dir: String,
+    retention_days: u64,
+    shutdown: CancellationToken,
+) {
+    if retention_days == 0 {
+        return;
+    }
+
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(CLEANUP_INTERVAL_SECS));
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => {
+                    tracing::info!("Trash cleanup task shutting down");
+                    break;
+                }
+                _ = interval.tick() => {
+                    let cutoff = chrono::Utc::now().timestamp()
+                        - (retention_days * 86_400) as i64;
+                    match purge_expired(&pool, &data_dir, cutoff).await {
+                        Ok(0) => {}
+                        Ok(count) => tracing::info!(count, "Purged expired trash entries"),
+                        Err(e) => tracing::warn!("Trash cleanup error: {e}"),
+                    }
+                }
+            }
+        }
+    });
+}
+
+async fn remove_payload(data_dir: &str, entry: &TrashEntry) -> Result<(), AppError> {
+    let path = trash_dir(data_dir).join(&entry.trashed_name);
+    let result = if entry.is_dir {
+        tokio::fs::remove_dir_all(&path).await
+    } else {
+        tokio::fs::remove_file(&path).await
+    };
+
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(AppError::Io(e)),
+    }
+}
+
+/// Moves a file or directory, falling back to copy+delete when `rename`
+/// cannot cross filesystems.
+async fn move_path(source: &Path, destination: &Path) -> Result<(), AppError> {
+    match tokio::fs::rename(source, destination).await {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let source = source.to_path_buf();
+            let destination = destination.to_path_buf();
+            tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                copy_recursively(&source, &destination)?;
+                let metadata = std::fs::symlink_metadata(&source)?;
+                if metadata.is_dir() {
+                    std::fs::remove_dir_all(&source)
+                } else {
+                    std::fs::remove_file(&source)
+                }
+            })
+            .await
+            .map_err(|e| AppError::Internal(format!("move task failed: {e}")))?
+            .map_err(AppError::Io)
+        }
+    }
+}
+
+fn copy_recursively(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let metadata = std::fs::symlink_metadata(source)?;
+    if metadata.is_dir() {
+        std::fs::create_dir_all(destination)?;
+        for entry in std::fs::read_dir(source)? {
+            let entry = entry?;
+            copy_recursively(&entry.path(), &destination.join(entry.file_name()))?;
+        }
+    } else {
+        std::fs::copy(source, destination)?;
+    }
+    Ok(())
+}
+
+async fn unique_restore_path(path: &Path) -> Result<PathBuf, AppError> {
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "item".into());
+    let extension = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+
+    for n in 1..10_000 {
+        let candidate = parent.join(format!("{stem} (restored{n}){extension}"));
+        if tokio::fs::symlink_metadata(&candidate).await.is_err() {
+            return Ok(candidate);
+        }
+    }
+
+    Err(AppError::Conflict(
+        "Could not find a free name to restore to".into(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trash_dir_lives_under_the_data_dir() {
+        assert_eq!(trash_dir("C:/data"), Path::new("C:/data").join("trash"),);
+    }
+}

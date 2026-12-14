@@ -11,7 +11,6 @@ interface FileListProps {
   selected: Set<string>
   onToggleSelect: (path: string) => void
   onExtract?: (path: string) => void
-  onShare?: (entry: FileEntry) => void
 }
 
 export default function FileList({
@@ -23,7 +22,6 @@ export default function FileList({
   selected,
   onToggleSelect,
   onExtract,
-  onShare,
 }: FileListProps) {
   // Sort: directories first, then files, both alphabetically
   const items = listing?.items
@@ -94,7 +92,6 @@ export default function FileList({
           selectMode={selectMode}
           onToggleSelect={onToggleSelect}
           onExtract={onExtract}
-          onShare={onShare}
         />
       ))}
 

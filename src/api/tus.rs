@@ -12,11 +12,13 @@ use base64::Engine;
 use dashmap::DashMap;
 use futures_util::StreamExt;
 use rusqlite::params;
-use tokio::io::AsyncWriteExt;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::api::middleware::auth::require_auth;
 use crate::error::AppError;
+use crate::services::change_log::{self, ChangeKind};
 use crate::services::file_ops;
 use crate::services::search_index::SearchIndex;
 use crate::state::AppState;
@@ -77,7 +79,13 @@ fn temp_path(cache_dir: &str, upload_id: &str) -> std::path::PathBuf {
         .join(upload_id)
 }
 
-async fn tus_options() -> impl IntoResponse {
+#[utoipa::path(
+    options,
+    path = "/api/tus",
+    tag = "uploads",
+    responses((status = 204, description = "TUS 1.0.0 capabilities in Tus-Resumable / Tus-Version / Tus-Extension headers"))
+)]
+pub(crate) async fn tus_options() -> impl IntoResponse {
     let mut headers = HeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("tus-resumable"),
@@ -94,7 +102,22 @@ async fn tus_options() -> impl IntoResponse {
     (StatusCode::NO_CONTENT, headers)
 }
 
-async fn create_upload(
+#[utoipa::path(
+    post,
+    path = "/api/tus",
+    tag = "uploads",
+    security(("bearer_auth" = [])),
+    params(
+        ("Upload-Length" = i64, Header, description = "Total upload size in bytes"),
+        ("Upload-Metadata" = String, Header, description = "Base64 key/value pairs; must include `filename`, may include `destination`"),
+    ),
+    responses(
+        (status = 201, description = "Upload created; Location header points at /api/tus/{id}"),
+        (status = 400, body = crate::api::openapi::ErrorBody),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn create_upload(
     State(state): State<AppState>,
     headers: HeaderMap,
     axum::Extension(user): axum::Extension<crate::db::user_repo::User>,
@@ -192,7 +215,19 @@ async fn create_upload(
     Ok((StatusCode::CREATED, resp_headers).into_response())
 }
 
-async fn query_offset(
+#[utoipa::path(
+    head,
+    path = "/api/tus/{id}",
+    tag = "uploads",
+    security(("bearer_auth" = [])),
+    params(("id" = String, Path, description = "Upload id")),
+    responses(
+        (status = 200, description = "Upload-Offset and Upload-Length headers describe the current state"),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 404, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn query_offset(
     State(state): State<AppState>,
     Path(upload_id): Path<String>,
 ) -> Result<Response, AppError> {
@@ -231,7 +266,26 @@ async fn query_offset(
     Ok((StatusCode::OK, headers).into_response())
 }
 
-async fn append_chunk(
+#[utoipa::path(
+    patch,
+    path = "/api/tus/{id}",
+    tag = "uploads",
+    security(("bearer_auth" = [])),
+    params(
+        ("id" = String, Path, description = "Upload id"),
+        ("Upload-Offset" = i64, Header, description = "Byte offset this chunk starts at"),
+        ("Upload-Checksum" = Option<String>, Header, description = "Optional `sha256 <base64 digest>` of this chunk"),
+    ),
+    request_body(content = String, content_type = "application/offset+octet-stream", description = "Raw chunk bytes"),
+    responses(
+        (status = 204, description = "Chunk appended; Upload-Offset header returns the new offset"),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 404, body = crate::api::openapi::ErrorBody),
+        (status = 409, body = crate::api::openapi::ErrorBody, description = "Offset mismatch"),
+        (status = 460, description = "Checksum mismatch (TUS checksum extension)"),
+    )
+)]
+pub(crate) async fn append_chunk(
     State(state): State<AppState>,
     Path(upload_id): Path<String>,
     headers: HeaderMap,
@@ -253,6 +307,28 @@ async fn append_chunk(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| AppError::BadRequest("Missing or invalid Upload-Offset header".into()))?;
+
+    // Optional TUS checksum extension (sha256 only): the digest covers this
+    // request's chunk, not the whole upload.
+    let expected_checksum: Option<Vec<u8>> =
+        match headers.get("upload-checksum").and_then(|v| v.to_str().ok()) {
+            Some(raw) => {
+                let (algorithm, value) = raw
+                    .split_once(' ')
+                    .ok_or_else(|| AppError::BadRequest("Invalid Upload-Checksum header".into()))?;
+                if algorithm != "sha256" {
+                    return Err(AppError::BadRequest(
+                        "Unsupported checksum algorithm (sha256 only)".into(),
+                    ));
+                }
+                Some(
+                    STANDARD.decode(value.trim()).map_err(|_| {
+                        AppError::BadRequest("Invalid Upload-Checksum encoding".into())
+                    })?,
+                )
+            }
+            None => None,
+        };
 
     // Serialize the offset check, file append, and offset update per upload-id
     // so concurrent PATCHes cannot interleave and corrupt the temp file.
@@ -290,13 +366,19 @@ async fn append_chunk(
     // stays consistent with the DB state.
     let chunk_len = {
         let mut file = tokio::fs::OpenOptions::new()
-            .append(true)
+            .write(true)
             .open(&tmp)
+            .await
+            .map_err(AppError::Io)?;
+        // Seek instead of opening in append mode: a rejected checksum needs
+        // set_len() to roll back, which fails on append-only handles on Windows.
+        file.seek(std::io::SeekFrom::Start(received_bytes as u64))
             .await
             .map_err(AppError::Io)?;
 
         let max_chunk = total_bytes - received_bytes;
         let mut written: i64 = 0;
+        let mut hasher = Sha256::new();
         let mut stream = body.into_data_stream();
         let mut failure: Option<AppError> = None;
 
@@ -319,6 +401,8 @@ async fn append_chunk(
                 break;
             }
 
+            hasher.update(&bytes);
+
             if let Err(e) = file.write_all(&bytes).await {
                 failure = Some(AppError::Io(e));
                 break;
@@ -328,6 +412,15 @@ async fn append_chunk(
         if failure.is_none() {
             if let Err(e) = file.flush().await {
                 failure = Some(AppError::Io(e));
+            }
+        }
+
+        if failure.is_none() {
+            if let Some(expected) = expected_checksum {
+                let digest = hasher.finalize();
+                if digest.as_slice() != expected.as_slice() {
+                    failure = Some(AppError::ChecksumMismatch);
+                }
             }
         }
 
@@ -381,6 +474,22 @@ async fn append_chunk(
                 .map_err(AppError::Io)?;
         }
 
+        let version_rel = final_path
+            .strip_prefix(&*state.canonical_root)
+            .map(file_ops::relative_path_string)
+            .unwrap_or_default();
+        if let Err(e) = crate::services::versions::snapshot(
+            &state.db,
+            &state.config.data_dir,
+            &final_path,
+            &version_rel,
+            None,
+        )
+        .await
+        {
+            tracing::warn!("Failed to snapshot upload target version: {e}");
+        }
+
         tokio::fs::rename(&tmp, &final_path)
             .await
             .map_err(AppError::Io)?;
@@ -404,6 +513,9 @@ async fn append_chunk(
             .map(|component| component.to_string_lossy())
             .collect::<Vec<_>>()
             .join("/");
+
+        change_log::record_best_effort(&state.db, &idx_path, ChangeKind::Modified, None).await;
+
         tokio::spawn(async move {
             let _ = indexer.upsert(&idx_path).await;
         });
@@ -422,7 +534,19 @@ async fn append_chunk(
     Ok((StatusCode::NO_CONTENT, resp_headers).into_response())
 }
 
-async fn cancel_upload(
+#[utoipa::path(
+    delete,
+    path = "/api/tus/{id}",
+    tag = "uploads",
+    security(("bearer_auth" = [])),
+    params(("id" = String, Path, description = "Upload id")),
+    responses(
+        (status = 204, description = "Upload cancelled and temp data removed"),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 404, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn cancel_upload(
     State(state): State<AppState>,
     Path(upload_id): Path<String>,
 ) -> Result<Response, AppError> {

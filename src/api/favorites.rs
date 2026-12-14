@@ -1,0 +1,194 @@
+//! Favorites (starred paths) and the recent-files feed.
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::middleware;
+use axum::routing::{get, put};
+use axum::{Json, Router};
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+
+use crate::api::middleware::auth::require_auth;
+use crate::db;
+use crate::error::AppError;
+use crate::services::file_ops;
+use crate::state::AppState;
+
+const DEFAULT_RECENT_LIMIT: u32 = 50;
+const MAX_RECENT_LIMIT: u32 = 200;
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub(crate) struct FavoritesResponse {
+    favorites: Vec<String>,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub(crate) struct RecentEntry {
+    path: String,
+    kind: String,
+    ts: i64,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub(crate) struct RecentResponse {
+    entries: Vec<RecentEntry>,
+}
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct RecentQuery {
+    /// Maximum entries to return (1-200, default 50).
+    limit: Option<u32>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/favorites",
+    tag = "files",
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, body = FavoritesResponse),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn list_favorites(
+    State(state): State<AppState>,
+) -> Result<Json<FavoritesResponse>, AppError> {
+    let paths = db::interact(&state.db, |conn| {
+        let mut stmt = conn.prepare("SELECT path FROM favorites ORDER BY created_at DESC")?;
+        let paths = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(paths)
+    })
+    .await?;
+
+    // Hide favorites whose file was deleted.
+    let mut alive = Vec::with_capacity(paths.len());
+    for path in paths {
+        if let Ok(resolved) = file_ops::safe_resolve(&state.canonical_root, &path) {
+            if tokio::fs::symlink_metadata(&resolved).await.is_ok() {
+                alive.push(path);
+            }
+        }
+    }
+
+    Ok(Json(FavoritesResponse { favorites: alive }))
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/favorites/{path}",
+    tag = "files",
+    security(("bearer_auth" = [])),
+    params(("path" = String, Path, description = "Path to star")),
+    responses(
+        (status = 204, description = "Favorited"),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 404, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn add_favorite(
+    State(state): State<AppState>,
+    Path(path): Path<String>,
+) -> Result<StatusCode, AppError> {
+    let resolved = file_ops::safe_resolve(&state.canonical_root, &path)?;
+    tokio::fs::symlink_metadata(&resolved)
+        .await
+        .map_err(|_| AppError::NotFound("Path not found".into()))?;
+
+    let now = chrono::Utc::now().timestamp();
+    db::interact(&state.db, move |conn| {
+        conn.execute(
+            "INSERT OR IGNORE INTO favorites (path, created_at) VALUES (?1, ?2)",
+            params![path, now],
+        )?;
+        Ok(())
+    })
+    .await?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/favorites/{path}",
+    tag = "files",
+    security(("bearer_auth" = [])),
+    params(("path" = String, Path, description = "Path to unstar")),
+    responses(
+        (status = 204, description = "Removed from favorites"),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn remove_favorite(
+    State(state): State<AppState>,
+    Path(path): Path<String>,
+) -> Result<StatusCode, AppError> {
+    db::interact(&state.db, move |conn| {
+        conn.execute("DELETE FROM favorites WHERE path = ?1", params![path])?;
+        Ok(())
+    })
+    .await?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/recent",
+    tag = "files",
+    security(("bearer_auth" = [])),
+    params(RecentQuery),
+    responses(
+        (status = 200, body = RecentResponse, description = "Most recently changed existing paths, newest first"),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn list_recent(
+    State(state): State<AppState>,
+    Query(query): Query<RecentQuery>,
+) -> Result<Json<RecentResponse>, AppError> {
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_RECENT_LIMIT)
+        .clamp(1, MAX_RECENT_LIMIT);
+
+    let entries = db::interact(&state.db, move |conn| {
+        // Latest journal row per path, excluding paths whose latest event is
+        // a deletion.
+        let mut stmt = conn.prepare(
+            "SELECT c.path, c.kind, c.ts FROM changes c \
+             JOIN (SELECT path, MAX(id) AS max_id FROM changes GROUP BY path) latest \
+               ON latest.max_id = c.id \
+             WHERE c.kind != 'deleted' AND c.path != '' \
+             ORDER BY c.id DESC LIMIT ?1",
+        )?;
+        let entries = stmt
+            .query_map(params![limit], |row| {
+                Ok(RecentEntry {
+                    path: row.get(0)?,
+                    kind: row.get(1)?,
+                    ts: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(entries)
+    })
+    .await?;
+
+    Ok(Json(RecentResponse { entries }))
+}
+
+pub fn favorite_routes(state: AppState) -> Router<AppState> {
+    Router::new()
+        .route("/", get(list_favorites))
+        .route("/{*path}", put(add_favorite).delete(remove_favorite))
+        .route_layer(middleware::from_fn_with_state(state, require_auth))
+}
+
+pub fn recent_routes(state: AppState) -> Router<AppState> {
+    Router::new()
+        .route("/", get(list_recent))
+        .route_layer(middleware::from_fn_with_state(state, require_auth))
+}

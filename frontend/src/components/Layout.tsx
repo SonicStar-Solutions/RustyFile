@@ -1,4 +1,4 @@
-import { Outlet } from 'react-router'
+import { Link, Outlet } from 'react-router'
 import Sidebar from './Sidebar'
 import BottomNav from './BottomNav'
 import { Settings } from 'iconoir-react'
@@ -21,9 +21,13 @@ export default function Layout() {
               RUSTYFILE
             </h1>
           </div>
-          <button className="text-muted hover:text-primary transition-colors">
+          <Link
+            to="/settings"
+            className="text-muted hover:text-primary transition-colors"
+            aria-label="Settings"
+          >
             <Settings width={22} height={22} strokeWidth={1.8} />
-          </button>
+          </Link>
         </header>
 
         {/* Routed content */}

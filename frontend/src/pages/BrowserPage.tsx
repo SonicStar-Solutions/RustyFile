@@ -15,7 +15,6 @@ import FileList from '../components/FileList'
 import DropZone from '../components/DropZone'
 import UploadFAB from '../components/UploadFAB'
 import UploadManager from '../components/UploadManager'
-import ShareDialog from '../components/ShareDialog'
 import SearchSnippet from '../components/SearchSnippet'
 
 const SEARCH_SCOPES: { value: SearchScope; label: string }[] = [
@@ -47,9 +46,6 @@ export default function BrowserPage() {
 
   // Inline delete confirmation state
   const [pendingDelete, setPendingDelete] = useState<string | null>(null)
-
-  // Entry currently being shared (opens the share dialog)
-  const [shareEntry, setShareEntry] = useState<FileEntry | null>(null)
 
   // Inline new folder state
   const [showNewFolder, setShowNewFolder] = useState(false)
@@ -153,10 +149,6 @@ export default function BrowserPage() {
     setPendingDelete(path)
   }, [])
 
-  const handleShare = useCallback((entry: FileEntry) => {
-    setShareEntry(entry)
-  }, [])
-
   const confirmDelete = useCallback(async () => {
     if (!pendingDelete) return
     setActionError(null)
@@ -236,11 +228,6 @@ export default function BrowserPage() {
 
       {/* Upload manager */}
       <UploadManager items={uploadItems} onPause={pauseUpload} onResume={resumeUpload} onClear={clearCompleted} />
-
-      {/* Share dialog */}
-      {shareEntry && (
-        <ShareDialog entry={shareEntry} onClose={() => setShareEntry(null)} />
-      )}
 
       {/* Action error banner */}
       {actionError && (
@@ -510,7 +497,6 @@ export default function BrowserPage() {
                     selectMode={false}
                     onToggleSelect={() => {}}
                     showFullPath
-                    onShare={handleShare}
                   />
                   {entry.snippet && <SearchSnippet snippet={entry.snippet} />}
                 </div>
@@ -533,7 +519,6 @@ export default function BrowserPage() {
           selected={selected}
           onToggleSelect={toggleSelect}
           onExtract={handleExtract}
-          onShare={handleShare}
         />
       )}
 

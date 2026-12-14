@@ -1,5 +1,5 @@
 import { useState, memo, createElement } from 'react'
-import { Trash, Download, EditPencil, Expand, ShareAndroid } from 'iconoir-react'
+import { Trash, Download, EditPencil, Expand } from 'iconoir-react'
 import type { FileEntry } from '../lib/types'
 import { formatSize, formatDate } from '../lib/format'
 import { getFileIcon } from '../lib/icons'
@@ -16,7 +16,6 @@ interface FileRowProps {
   onToggleSelect: (path: string) => void
   showFullPath?: boolean
   onExtract?: (path: string) => void
-  onShare?: (entry: FileEntry) => void
 }
 
 interface FileIconProps {
@@ -42,7 +41,6 @@ export default memo(function FileRow({
   onToggleSelect,
   showFullPath,
   onExtract,
-  onShare,
 }: FileRowProps) {
   const [hovered, setHovered] = useState(false)
 
@@ -144,20 +142,6 @@ export default memo(function FileRow({
               aria-label={`Extract ${entry.name}`}
             >
               <Expand width={14} height={14} strokeWidth={2} />
-            </button>
-          )}
-          {onShare && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation()
-                onShare(entry)
-              }}
-              className="p-1.5 text-muted hover:text-primary transition-colors"
-              title="Share"
-              aria-label={`Share ${entry.name}`}
-            >
-              <ShareAndroid width={14} height={14} strokeWidth={2} />
             </button>
           )}
           <a

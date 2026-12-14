@@ -49,6 +49,11 @@ impl TestApp {
             secure_cookie: false,
             blocked_upload_extensions: ".php,.exe".into(),
             api_rate_limit: 120,
+            api_token_expiry_days: 0,
+            changes_retention_days: 30,
+            trash_retention_days: 30,
+            max_versions_per_file: 10,
+            version_retention_days: 90,
         };
 
         let pool = create_pool(&config).expect("Failed to create pool");
@@ -86,7 +91,7 @@ impl TestApp {
         let thumb_cache_dir = data_dir.path().join("cache").join("thumbs");
         std::fs::create_dir_all(&thumb_cache_dir).expect("Failed to create thumb cache dir");
         let thumb_worker =
-            rustyfile::services::thumbnail::ThumbWorker::new(2, thumb_cache_dir, 300);
+            rustyfile::services::thumbnail::ThumbWorker::new(2, thumb_cache_dir, 512);
 
         let hls_dir = data_dir.path().join("cache").join("hls");
         std::fs::create_dir_all(&hls_dir).expect("Failed to create HLS cache dir");

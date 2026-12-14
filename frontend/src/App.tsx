@@ -10,8 +10,9 @@ const BrowserPage = lazy(() => import('./pages/BrowserPage'))
 const EditorPage = lazy(() => import('./pages/EditorPage'))
 const PlayerPage = lazy(() => import('./pages/PlayerPage'))
 const PreviewPage = lazy(() => import('./pages/PreviewPage'))
-const SharesPage = lazy(() => import('./pages/SharesPage'))
-const SharePage = lazy(() => import('./pages/SharePage'))
+const SettingsPage = lazy(() => import('./pages/SettingsPage'))
+const TrashPage = lazy(() => import('./pages/TrashPage'))
+
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
   const { user, loading } = useAuth()
@@ -49,11 +50,6 @@ function AppRoutes() {
   return (
     <Routes>
       <Route path="/login" element={<LoginPage />} />
-      {/* Public share landing page — recipients are anonymous, no auth gate. */}
-      <Route
-        path="/share/:token"
-        element={<Suspense fallback={<LoadingScreen />}><SharePage /></Suspense>}
-      />
       <Route
         element={
           <RequireAuth>
@@ -65,7 +61,8 @@ function AppRoutes() {
         <Route path="/edit/*" element={<Suspense fallback={<LoadingScreen />}><EditorPage /></Suspense>} />
         <Route path="/play/*" element={<Suspense fallback={<LoadingScreen />}><PlayerPage /></Suspense>} />
         <Route path="/preview/*" element={<Suspense fallback={<LoadingScreen />}><PreviewPage /></Suspense>} />
-        <Route path="/shares" element={<Suspense fallback={<LoadingScreen />}><SharesPage /></Suspense>} />
+        <Route path="/settings" element={<Suspense fallback={<LoadingScreen />}><SettingsPage /></Suspense>} />
+        <Route path="/trash" element={<Suspense fallback={<LoadingScreen />}><TrashPage /></Suspense>} />
         <Route
           path="/stash/*"
           element={

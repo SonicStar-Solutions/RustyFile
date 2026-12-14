@@ -1,17 +1,22 @@
 pub mod archive;
 pub mod auth;
+pub mod changes;
 pub mod download;
 pub mod events;
+pub mod favorites;
 pub mod files;
 pub mod health;
 pub mod hls;
 pub mod middleware;
-pub mod public_shares;
+pub mod openapi;
 pub mod search;
 pub mod setup;
-pub mod shares;
+pub mod system;
 pub mod thumbs;
+pub mod tokens;
+pub mod trash;
 pub mod tus;
+pub mod versions;
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
@@ -94,7 +99,7 @@ pub fn build_router(state: AppState) -> Router {
     let cached_api_routes = Router::new()
         .nest("/health", health::routes())
         .nest("/setup", setup::routes())
-        .nest("/auth", auth::routes())
+        .nest("/auth", auth::routes(state.clone()))
         .nest(
             "/fs/search",
             search::routes(state.clone()).route_layer(axum_mw::from_fn_with_state(
@@ -103,7 +108,14 @@ pub fn build_router(state: AppState) -> Router {
             )),
         )
         .nest("/fs", files::routes(state.clone()))
-        .nest("/shares", shares::routes(state.clone()))
+        .nest("/tokens", tokens::routes(state.clone()))
+        .nest("/changes", changes::routes(state.clone()))
+        .nest("/trash", trash::routes(state.clone()))
+        .nest("/versions", versions::routes(state.clone()))
+        .nest("/favorites", favorites::favorite_routes(state.clone()))
+        .nest("/recent", favorites::recent_routes(state.clone()))
+        .nest("/system", system::routes(state.clone()))
+        .nest("/openapi.json", openapi::routes(state.clone()))
         // Axum nest doesn't match trailing slash.
         .route("/fs/", get(|| async { Redirect::permanent("/api/fs") }))
         .layer(SetResponseHeaderLayer::overriding(
@@ -206,11 +218,6 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/api", tus_routes)
         .nest("/api", hls_routes)
         .nest("/api/archive", archive::routes(state.clone()))
-        // Anonymous share links: downloads stream whole files/dir-zips and
-        // drop uploads read large bodies, so the whole group gets the slow
-        // timeout. NO auth middleware — access control is the share token
-        // (+ optional password), rate-limited per IP inside.
-        .nest("/api/public/shares", public_shares::routes(state.clone()))
         .layer(slow_timeout);
 
     // SSE stream is long-lived by design: no timeout layer at all (it still

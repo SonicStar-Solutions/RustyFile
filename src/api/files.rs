@@ -1,5 +1,5 @@
 use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware;
 use axum::routing::get;
 use axum::{Json, Router};
@@ -8,11 +8,12 @@ use serde::{Deserialize, Serialize};
 use crate::api::middleware::auth::require_auth;
 use crate::db::user_repo;
 use crate::error::AppError;
+use crate::services::change_log::{self, ChangeKind};
 use crate::services::file_ops;
 use crate::services::search_index::SearchIndex;
 use crate::state::AppState;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum CreateKind {
     Directory,
@@ -20,7 +21,7 @@ pub(crate) enum CreateKind {
     Unknown,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum SortField {
     #[default]
@@ -32,50 +33,158 @@ pub(crate) enum SortField {
     Unknown,
 }
 
-#[derive(Debug, Deserialize)]
+impl SortField {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Name | Self::Unknown => "name",
+            Self::Size => "size",
+            Self::Modified => "modified",
+            Self::Type => "type",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub(crate) struct BrowseQuery {
     pub content: Option<bool>,
     #[serde(default)]
     pub sort: SortField,
     pub order: Option<String>,
+    /// Maximum number of entries to return (clamped to `max_listing_items`).
+    pub limit: Option<usize>,
+    /// Opaque cursor from a previous response's `next_cursor`.
+    pub cursor: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+/// Opaque pagination cursor: binds a page to the listing it came from so a
+/// cursor cannot be replayed against a different path or sort order.
+#[derive(Debug, Serialize, Deserialize)]
+struct ListingCursor {
+    path: String,
+    sort: String,
+    order: String,
+    offset: usize,
+}
+
+fn encode_cursor(cursor: &ListingCursor) -> String {
+    use base64::Engine;
+    let json = serde_json::to_vec(cursor).expect("listing cursor is serializable");
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json)
+}
+
+fn decode_cursor(raw: &str) -> Result<ListingCursor, AppError> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(raw)
+        .map_err(|_| AppError::BadRequest("Invalid cursor".into()))?;
+    serde_json::from_slice(&bytes).map_err(|_| AppError::BadRequest("Invalid cursor".into()))
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub(crate) struct CreateBody {
     #[serde(rename = "type")]
     pub kind: CreateKind,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub(crate) struct RenameBody {
     pub destination: String,
     #[serde(default)]
     pub overwrite: bool,
 }
 
-#[derive(Debug, Serialize)]
-struct FileInfoResponse {
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub(crate) struct FileInfoResponse {
     #[serde(flatten)]
     entry: file_ops::FileEntry,
     #[serde(skip_serializing_if = "Option::is_none")]
     content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     subtitles: Option<Vec<String>>,
+    /// Validator to send back as `If-Match` on the next write.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
-struct MutationResponse {
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub(crate) struct MutationResponse {
     message: String,
 }
 
-async fn browse(
+#[utoipa::path(
+    get,
+    path = "/api/fs",
+    tag = "files",
+    security(("bearer_auth" = [])),
+    params(BrowseQuery),
+    responses(
+        (status = 200, description = "Directory listing (DirListing); paged when `limit` is set, with `next_cursor` for the next page"),
+        (status = 400, body = crate::api::openapi::ErrorBody),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 404, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn browse_root(
     State(state): State<AppState>,
-    path: Option<Path<String>>,
     Query(query): Query<BrowseQuery>,
     Extension(_user): Extension<user_repo::User>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let user_path = path.map(|Path(p)| p).unwrap_or_default();
+    browse_inner(state, String::new(), query).await
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/fs/{path}",
+    tag = "files",
+    security(("bearer_auth" = [])),
+    params(
+        ("path" = String, Path, description = "Path relative to the storage root"),
+        BrowseQuery
+    ),
+    responses(
+        (status = 200, description = "Directory listing (DirListing), or file info with optional text content (FileInfoResponse) when `content=true`"),
+        (status = 400, body = crate::api::openapi::ErrorBody),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 404, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn browse(
+    State(state): State<AppState>,
+    Path(user_path): Path<String>,
+    Query(query): Query<BrowseQuery>,
+    Extension(_user): Extension<user_repo::User>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    browse_inner(state, user_path, query).await
+}
+
+async fn browse_inner(
+    state: AppState,
+    user_path: String,
+    query: BrowseQuery,
+) -> Result<Json<serde_json::Value>, AppError> {
     let resolved = file_ops::safe_resolve(&state.canonical_root, &user_path)?;
+
+    let ascending = query.order.as_deref().unwrap_or("asc") != "desc";
+    let order = if ascending { "asc" } else { "desc" };
+    let limit = query
+        .limit
+        .map(|l| l.clamp(1, state.config.max_listing_items));
+    let offset = match &query.cursor {
+        Some(raw) => {
+            let cursor = decode_cursor(raw)?;
+            if cursor.path != user_path
+                || cursor.sort != query.sort.as_str()
+                || cursor.order != order
+            {
+                return Err(AppError::BadRequest(
+                    "Cursor does not belong to this listing request".into(),
+                ));
+            }
+            cursor.offset
+        }
+        None => 0,
+    };
 
     let metadata = tokio::fs::metadata(&resolved)
         .await
@@ -98,7 +207,6 @@ async fn browse(
         // Sort via an index vector to avoid deep-cloning the entire DirListing.
         let items = &cached.items;
         let sort_field = &query.sort;
-        let ascending = query.order.as_deref().unwrap_or("asc") != "desc";
 
         let mut indices: Vec<usize> = (0..items.len()).collect();
         indices.sort_by(|&i, &j| {
@@ -133,14 +241,36 @@ async fn browse(
 
         let sorted_items: Vec<&file_ops::FileEntry> = indices.iter().map(|&i| &items[i]).collect();
 
+        let total = sorted_items.len();
+        let page_end = match limit {
+            Some(l) => offset.saturating_add(l).min(total),
+            None => total,
+        };
+        let page: &[&file_ops::FileEntry] = if offset >= total {
+            &[]
+        } else {
+            &sorted_items[offset..page_end]
+        };
+        let next_cursor = if limit.is_some() && page_end < total {
+            Some(encode_cursor(&ListingCursor {
+                path: user_path.clone(),
+                sort: sort_field.as_str().to_string(),
+                order: order.to_string(),
+                offset: page_end,
+            }))
+        } else {
+            None
+        };
+
         // Build response JSON directly from the Arc without cloning the listing.
         let response = serde_json::json!({
             "path": cached.path,
-            "items": sorted_items,
+            "items": page,
             "num_dirs": cached.num_dirs,
             "num_files": cached.num_files,
-            "total": cached.total,
+            "total": if limit.is_some() { Some(total) } else { cached.total },
             "truncated": cached.truncated,
+            "next_cursor": next_cursor,
         });
 
         Ok(Json(response))
@@ -190,6 +320,7 @@ async fn browse(
             entry,
             content,
             subtitles,
+            etag: Some(file_ops::etag(&metadata)),
         };
 
         Ok(Json(
@@ -198,17 +329,49 @@ async fn browse(
     }
 }
 
-async fn save_file(
+#[utoipa::path(
+    put,
+    path = "/api/fs/{path}",
+    tag = "files",
+    security(("bearer_auth" = [])),
+    params(("path" = String, Path, description = "Destination path relative to the storage root")),
+    request_body(content = String, content_type = "application/octet-stream", description = "Raw file bytes"),
+    responses(
+        (status = 200, body = MutationResponse),
+        (status = 400, body = crate::api::openapi::ErrorBody),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 404, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn save_file(
     State(state): State<AppState>,
     Path(user_path): Path<String>,
     Extension(_user): Extension<user_repo::User>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
-) -> Result<(StatusCode, Json<MutationResponse>), AppError> {
+) -> Result<(StatusCode, HeaderMap, Json<MutationResponse>), AppError> {
     let resolved = file_ops::safe_resolve(&state.canonical_root, &user_path)?;
+
+    let existing_metadata = tokio::fs::metadata(&resolved).await.ok();
+    check_preconditions(&headers, existing_metadata.as_ref())?;
 
     // Check blocked file extensions.
     if let Some(name) = resolved.file_name().and_then(|n| n.to_str()) {
         file_ops::check_blocked_extension(name, &state.blocked_extensions)?;
+    }
+
+    // Snapshot the previous content before overwriting it.
+    let new_hash = blake3::hash(&body).to_hex().to_string();
+    if let Err(e) = crate::services::versions::snapshot(
+        &state.db,
+        &state.config.data_dir,
+        &resolved,
+        &user_path,
+        Some(&new_hash),
+    )
+    .await
+    {
+        tracing::warn!(path = %user_path, "Failed to snapshot file version: {e}");
     }
 
     file_ops::write_file(&resolved, &body).await?;
@@ -218,21 +381,46 @@ async fn save_file(
         state.dir_cache.invalidate(&key).await;
     }
 
+    change_log::record_best_effort(&state.db, &user_path, ChangeKind::Modified, None).await;
+
     let indexer = state.search_indexer.clone();
     let idx_path = user_path.clone();
     tokio::spawn(async move {
         let _ = indexer.upsert(&idx_path).await;
     });
 
+    let written_metadata = tokio::fs::metadata(&resolved).await.map_err(AppError::Io)?;
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(
+        header::ETAG,
+        HeaderValue::from_str(&file_ops::etag(&written_metadata))
+            .expect("etag is a valid header value"),
+    );
+
     Ok((
         StatusCode::OK,
+        response_headers,
         Json(MutationResponse {
             message: format!("File saved: {user_path}"),
         }),
     ))
 }
 
-async fn create(
+#[utoipa::path(
+    post,
+    path = "/api/fs/{path}",
+    tag = "files",
+    security(("bearer_auth" = [])),
+    params(("path" = String, Path, description = "Directory path to create")),
+    request_body = CreateBody,
+    responses(
+        (status = 201, body = MutationResponse),
+        (status = 400, body = crate::api::openapi::ErrorBody),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 409, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn create(
     State(state): State<AppState>,
     Path(user_path): Path<String>,
     Extension(_user): Extension<user_repo::User>,
@@ -256,6 +444,8 @@ async fn create(
         state.dir_cache.invalidate(&key).await;
     }
 
+    change_log::record_best_effort(&state.db, &user_path, ChangeKind::Created, None).await;
+
     let indexer = state.search_indexer.clone();
     let idx_path = user_path.clone();
     tokio::spawn(async move {
@@ -270,25 +460,108 @@ async fn create(
     ))
 }
 
-async fn remove(
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct DeleteQuery {
+    /// Skip the trash and delete irreversibly.
+    permanent: Option<bool>,
+}
+
+/// Enforces `If-Match` / `If-None-Match` against the current file entity.
+/// `metadata` is `None` when the path does not exist.
+fn check_preconditions(
+    headers: &HeaderMap,
+    metadata: Option<&std::fs::Metadata>,
+) -> Result<(), AppError> {
+    let current = metadata.map(file_ops::etag);
+
+    if let Some(if_match) = headers.get(header::IF_MATCH).and_then(|v| v.to_str().ok()) {
+        let matched = current
+            .as_deref()
+            .is_some_and(|etag| if_match == "*" || list_matches(if_match, etag));
+        if !matched {
+            return Err(AppError::PreconditionFailed(
+                "If-Match does not match the current file".into(),
+            ));
+        }
+    }
+
+    if let Some(if_none_match) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    {
+        let matched = current
+            .as_deref()
+            .is_some_and(|etag| if_none_match == "*" || list_matches(if_none_match, etag));
+        if matched {
+            return Err(AppError::PreconditionFailed(
+                "If-None-Match matches the current file".into(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Whether any comma-separated entity tag in `header` equals `etag`.
+fn list_matches(header: &str, etag: &str) -> bool {
+    header
+        .split(',')
+        .any(|candidate| candidate.trim() == etag || candidate.trim() == "*")
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/fs/{path}",
+    tag = "files",
+    security(("bearer_auth" = [])),
+    params(
+        ("path" = String, Path, description = "File or directory to delete"),
+        DeleteQuery
+    ),
+    responses(
+        (status = 200, body = MutationResponse, description = "Moved to trash, or permanently deleted with `permanent=true`"),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 404, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn remove(
     State(state): State<AppState>,
     Path(user_path): Path<String>,
+    Query(query): Query<DeleteQuery>,
     Extension(_user): Extension<user_repo::User>,
+    headers: HeaderMap,
 ) -> Result<Json<MutationResponse>, AppError> {
     let resolved = file_ops::safe_resolve(&state.canonical_root, &user_path)?;
 
-    // Need is_dir before delete to choose index removal strategy.
-    let is_dir = tokio::fs::metadata(&resolved)
+    // Need is_dir before removal to choose index removal strategy.
+    let metadata = tokio::fs::metadata(&resolved)
         .await
-        .map(|m| m.is_dir())
-        .unwrap_or(false);
+        .map_err(|_| AppError::NotFound("Path not found".into()))?;
+    check_preconditions(&headers, Some(&metadata))?;
+    let is_dir = metadata.is_dir();
 
-    file_ops::delete(&state.canonical_root, &resolved).await?;
+    let permanent = query.permanent.unwrap_or(false);
+    let message = if permanent {
+        file_ops::delete(&state.canonical_root, &resolved).await?;
+        format!("Deleted: {user_path}")
+    } else {
+        crate::services::trash::move_to_trash(
+            &state.db,
+            &state.config.data_dir,
+            &resolved,
+            &user_path,
+        )
+        .await?;
+        format!("Moved to trash: {user_path}")
+    };
 
     if let Some(parent) = resolved.parent() {
         let key = parent.to_string_lossy().into_owned();
         state.dir_cache.invalidate(&key).await;
     }
+
+    change_log::record_best_effort(&state.db, &user_path, ChangeKind::Deleted, None).await;
 
     let indexer = state.search_indexer.clone();
     let idx_path = user_path.clone();
@@ -300,19 +573,38 @@ async fn remove(
         }
     });
 
-    Ok(Json(MutationResponse {
-        message: format!("Deleted: {user_path}"),
-    }))
+    Ok(Json(MutationResponse { message }))
 }
 
-async fn rename_item(
+#[utoipa::path(
+    patch,
+    path = "/api/fs/{path}",
+    tag = "files",
+    security(("bearer_auth" = [])),
+    params(("path" = String, Path, description = "Current path")),
+    request_body = RenameBody,
+    responses(
+        (status = 200, body = MutationResponse),
+        (status = 400, body = crate::api::openapi::ErrorBody),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 404, body = crate::api::openapi::ErrorBody),
+        (status = 409, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn rename_item(
     State(state): State<AppState>,
     Path(user_path): Path<String>,
     Extension(_user): Extension<user_repo::User>,
+    headers: HeaderMap,
     Json(body): Json<RenameBody>,
 ) -> Result<Json<MutationResponse>, AppError> {
     let from = file_ops::safe_resolve(&state.canonical_root, &user_path)?;
     let to = file_ops::safe_resolve(&state.canonical_root, &body.destination)?;
+
+    let metadata = tokio::fs::symlink_metadata(&from)
+        .await
+        .map_err(|_| AppError::NotFound("Path not found".into()))?;
+    check_preconditions(&headers, Some(&metadata))?;
 
     file_ops::rename(&from, &to, body.overwrite).await?;
 
@@ -324,6 +616,14 @@ async fn rename_item(
         let key = parent.to_string_lossy().into_owned();
         state.dir_cache.invalidate(&key).await;
     }
+
+    change_log::record_best_effort(
+        &state.db,
+        &body.destination,
+        ChangeKind::Renamed,
+        Some(&user_path),
+    )
+    .await;
 
     let indexer = state.search_indexer.clone();
     let old_path = user_path.clone();
@@ -341,7 +641,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
     let max_upload = state.config.max_upload_bytes;
 
     Router::new()
-        .route("/", get(browse))
+        .route("/", get(browse_root))
         .route(
             "/{*path}",
             get(browse)

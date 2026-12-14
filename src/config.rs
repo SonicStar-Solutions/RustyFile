@@ -81,6 +81,26 @@ struct CliArgs {
     /// Max API requests per IP per minute for expensive endpoints
     #[arg(long, env = "RUSTYFILE_API_RATE_LIMIT")]
     api_rate_limit: Option<u32>,
+
+    /// Default lifetime in days for newly created API tokens (0 = never expires)
+    #[arg(long, env = "RUSTYFILE_API_TOKEN_EXPIRY_DAYS")]
+    api_token_expiry_days: Option<u64>,
+
+    /// Days to keep the delta-sync change journal (0 = keep forever)
+    #[arg(long, env = "RUSTYFILE_CHANGES_RETENTION_DAYS")]
+    changes_retention_days: Option<u64>,
+
+    /// Days to keep items in the trash before permanent deletion (0 = keep forever)
+    #[arg(long, env = "RUSTYFILE_TRASH_RETENTION_DAYS")]
+    trash_retention_days: Option<u64>,
+
+    /// Maximum versions kept per file (0 = unlimited)
+    #[arg(long, env = "RUSTYFILE_MAX_VERSIONS_PER_FILE")]
+    max_versions_per_file: Option<u32>,
+
+    /// Days to keep file versions (0 = keep forever)
+    #[arg(long, env = "RUSTYFILE_VERSION_RETENTION_DAYS")]
+    version_retention_days: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,6 +164,26 @@ pub struct AppConfig {
     /// Max API requests per IP per minute for expensive endpoints (search, thumbnails, HLS)
     #[serde(default = "default_api_rate_limit")]
     pub api_rate_limit: u32,
+
+    /// Default lifetime in days for newly created API tokens (0 = never expires)
+    #[serde(default = "default_api_token_expiry_days")]
+    pub api_token_expiry_days: u64,
+
+    /// Days to keep the delta-sync change journal (0 = keep forever)
+    #[serde(default = "default_changes_retention_days")]
+    pub changes_retention_days: u64,
+
+    /// Days to keep items in the trash before permanent deletion (0 = keep forever)
+    #[serde(default = "default_trash_retention_days")]
+    pub trash_retention_days: u64,
+
+    /// Maximum versions kept per file (0 = unlimited)
+    #[serde(default = "default_max_versions_per_file")]
+    pub max_versions_per_file: u32,
+
+    /// Days to keep file versions (0 = keep forever)
+    #[serde(default = "default_version_retention_days")]
+    pub version_retention_days: u64,
 }
 
 // ── Default value constants (single source of truth) ──────────────────────────
@@ -167,6 +207,11 @@ const DEFAULT_SECURE_COOKIE: bool = true;
 const DEFAULT_BLOCKED_UPLOAD_EXTENSIONS: &str =
     ".php,.phtml,.php5,.sh,.bash,.cgi,.pl,.py,.rb,.exe,.bat,.cmd,.ps1,.msi,.dll,.so,.com,.scr,.vbs,.vbe,.wsf,.wsh,.jar";
 const DEFAULT_API_RATE_LIMIT: u32 = 60;
+const DEFAULT_API_TOKEN_EXPIRY_DAYS: u64 = 0;
+const DEFAULT_CHANGES_RETENTION_DAYS: u64 = 30;
+const DEFAULT_TRASH_RETENTION_DAYS: u64 = 30;
+const DEFAULT_MAX_VERSIONS_PER_FILE: u32 = 10;
+const DEFAULT_VERSION_RETENTION_DAYS: u64 = 90;
 
 fn default_host() -> String {
     DEFAULT_HOST.into()
@@ -225,6 +270,21 @@ fn default_blocked_upload_extensions() -> String {
 fn default_api_rate_limit() -> u32 {
     DEFAULT_API_RATE_LIMIT
 }
+fn default_api_token_expiry_days() -> u64 {
+    DEFAULT_API_TOKEN_EXPIRY_DAYS
+}
+fn default_changes_retention_days() -> u64 {
+    DEFAULT_CHANGES_RETENTION_DAYS
+}
+fn default_trash_retention_days() -> u64 {
+    DEFAULT_TRASH_RETENTION_DAYS
+}
+fn default_max_versions_per_file() -> u32 {
+    DEFAULT_MAX_VERSIONS_PER_FILE
+}
+fn default_version_retention_days() -> u64 {
+    DEFAULT_VERSION_RETENTION_DAYS
+}
 
 impl Default for AppConfig {
     fn default() -> Self {
@@ -248,6 +308,11 @@ impl Default for AppConfig {
             secure_cookie: DEFAULT_SECURE_COOKIE,
             blocked_upload_extensions: DEFAULT_BLOCKED_UPLOAD_EXTENSIONS.into(),
             api_rate_limit: DEFAULT_API_RATE_LIMIT,
+            api_token_expiry_days: DEFAULT_API_TOKEN_EXPIRY_DAYS,
+            changes_retention_days: DEFAULT_CHANGES_RETENTION_DAYS,
+            trash_retention_days: DEFAULT_TRASH_RETENTION_DAYS,
+            max_versions_per_file: DEFAULT_MAX_VERSIONS_PER_FILE,
+            version_retention_days: DEFAULT_VERSION_RETENTION_DAYS,
         }
     }
 }
@@ -294,6 +359,11 @@ impl AppConfig {
             secure_cookie,
             blocked_upload_extensions,
             api_rate_limit,
+            api_token_expiry_days,
+            changes_retention_days,
+            trash_retention_days,
+            max_versions_per_file,
+            version_retention_days,
         );
 
         let config: Self = figment.extract()?;

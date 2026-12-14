@@ -2,7 +2,7 @@ services:
   rustyfile:
     build: .
     ports:
-      - "8080:80"
+      - "3060:3060"
     volumes:
       - ./files:/data
       - rustyfile_data:/config

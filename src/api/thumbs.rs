@@ -1,8 +1,9 @@
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{header, Response, StatusCode};
 use axum::middleware;
 use axum::routing::get;
 use axum::{body::Body, Router};
+use serde::Deserialize;
 use tokio_util::io::ReaderStream;
 
 use crate::api::middleware::auth::require_auth;
@@ -15,14 +16,50 @@ use crate::state::AppState;
 /// Thumbnails are content-addressed by source path, so clients may cache for a day.
 const THUMB_CACHE_CONTROL: &str = "public, max-age=86400, immutable";
 
-async fn thumbnail(
+/// Thumbnail edge sizes the server is willing to generate.
+const ALLOWED_SIZES: [u32; 5] = [64, 128, 256, 300, 512];
+const DEFAULT_SIZE: u32 = 300;
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct ThumbQuery {
+    /// Longest edge in pixels: 64, 128, 256, 300 (default) or 512.
+    size: Option<u32>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/thumbs/{path}",
+    tag = "media",
+    security(("bearer_auth" = [])),
+    params(
+        ("path" = String, Path, description = "Image path relative to the storage root"),
+        ThumbQuery
+    ),
+    responses(
+        (status = 200, description = "JPEG thumbnail (cached)", content_type = "image/jpeg"),
+        (status = 400, body = crate::api::openapi::ErrorBody),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 404, body = crate::api::openapi::ErrorBody),
+        (status = 429, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn thumbnail(
     State(state): State<AppState>,
     Path(user_path): Path<String>,
+    Query(query): Query<ThumbQuery>,
     Extension(_user): Extension<user_repo::User>,
 ) -> Result<Response<Body>, AppError> {
+    let size = query.size.unwrap_or(DEFAULT_SIZE);
+    if !ALLOWED_SIZES.contains(&size) {
+        return Err(AppError::BadRequest(format!(
+            "Unsupported thumbnail size {size}; allowed: {ALLOWED_SIZES:?}"
+        )));
+    }
+
     let resolved = file_ops::safe_resolve(&state.canonical_root, &user_path)?;
 
-    let thumb_path = state.thumb_worker.get_or_generate(&resolved).await?;
+    let thumb_path = state.thumb_worker.get_or_generate(&resolved, size).await?;
 
     let file = tokio::fs::File::open(&thumb_path)
         .await

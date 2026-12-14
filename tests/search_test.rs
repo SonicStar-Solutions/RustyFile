@@ -108,9 +108,7 @@ async fn search_pagination() {
     assert_eq!(body["results"].as_array().unwrap().len(), 2);
 }
 
-// ── Full-text content search (FTS5) ─────────────────────────────────────
-
-/// Snippet markers emitted by the backend (see search_index::SNIPPET_START/END).
+// ── Full-text content search (FTS5) ─────────────────────────────────────/// Snippet markers emitted by the backend (see search_index::SNIPPET_START/END).
 const SNIPPET_START: char = '\u{e000}';
 const SNIPPET_END: char = '\u{e001}';
 
@@ -338,4 +336,89 @@ async fn search_filters_by_directory_type() {
     let body: serde_json::Value = resp.json().await.unwrap();
     let results = body["results"].as_array().unwrap();
     assert!(results.iter().all(|r| r["is_dir"].as_bool().unwrap()));
+}
+
+/// Regression: renaming a directory in the index must move its children too
+/// (the SQL LIKE escape previously treated the wildcard as a literal `%`).
+#[tokio::test]
+async fn rename_prefix_moves_children_in_index() {
+    use std::sync::Arc;
+
+    use rustyfile::config::AppConfig;
+    use rustyfile::db::{create_pool, run_migrations};
+    use rustyfile::services::search_index::{SearchIndexer, SearchQuery, SearchScope};
+
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+
+    let config = AppConfig {
+        root: root.path().to_string_lossy().to_string(),
+        data_dir: data.path().to_string_lossy().to_string(),
+        cache_dir: data.path().join("cache").to_string_lossy().to_string(),
+        ..AppConfig::default()
+    };
+
+    let pool = create_pool(&config).unwrap();
+    run_migrations(&pool).await.unwrap();
+
+    std::fs::create_dir_all(root.path().join("dir")).unwrap();
+    std::fs::write(root.path().join("dir").join("child.txt"), b"content").unwrap();
+
+    let indexer = SearchIndexer::new(pool, Arc::new(root.path().canonicalize().unwrap()));
+    indexer.full_reindex().await.unwrap();
+    indexer.rename_prefix("dir", "renamed").await.unwrap();
+
+    let results = indexer
+        .search(SearchQuery {
+            q: "child".into(),
+            scope: SearchScope::Names,
+            file_type: None,
+            min_size: None,
+            max_size: None,
+            after: None,
+            before: None,
+            path: None,
+            limit: 50,
+            offset: 0,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(results.total, 1);
+    assert_eq!(results.results[0].entry.path, "renamed/child.txt");
+}
+
+#[tokio::test]
+async fn content_search_indexes_docx_text() {
+    use std::io::Write;
+
+    let app = TestApp::spawn().await;
+    let token = app.create_admin().await;
+
+    let path = app.root_dir.path().join("report.docx");
+    {
+        let file = std::fs::File::create(&path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("word/document.xml", options).unwrap();
+        zip.write_all(
+            b"<w:document><w:body><w:p><w:t>uniquequokka marker</w:t></w:p></w:body></w:document>",
+        )
+        .unwrap();
+        zip.finish().unwrap();
+    }
+    app.reindex().await;
+
+    let resp = app
+        .client
+        .get(app.url("/api/fs/search?q=uniquequokka&scope=content"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("Failed to search");
+    assert_eq!(resp.status(), 200);
+
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["total"], 1, "docx text should be content-indexed");
+    assert_eq!(body["results"][0]["path"], "report.docx");
 }

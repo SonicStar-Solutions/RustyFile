@@ -30,13 +30,13 @@ COPY --from=builder /app/target/release/rustyfile /usr/local/bin/rustyfile
 
 USER rustyfile
 ENV RUSTYFILE_HOST=0.0.0.0
-ENV RUSTYFILE_PORT=80
+ENV RUSTYFILE_PORT=3060
 ENV RUSTYFILE_ROOT=/data
 ENV RUSTYFILE_DATA_DIR=/config
 
-EXPOSE 80
+EXPOSE 3060
 VOLUME ["/data", "/config"]
 
-HEALTHCHECK --interval=30s --timeout=3s CMD wget -q --spider http://localhost:80/api/health || exit 1
+HEALTHCHECK --interval=30s --timeout=3s CMD wget -q --spider http://localhost:3060/api/health || exit 1
 
 ENTRYPOINT ["rustyfile"]

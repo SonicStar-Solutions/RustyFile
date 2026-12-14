@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::services::file_ops::FileEntry;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum FileType {
     File,
@@ -121,7 +121,7 @@ fn fts5_match_expr(q: &str) -> Option<String> {
 
 /// What the query is matched against: file names (default), file contents,
 /// or both.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum SearchScope {
     #[default]
@@ -130,7 +130,8 @@ pub enum SearchScope {
     Both,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct SearchQuery {
     pub q: String,
     #[serde(default)]
@@ -151,7 +152,7 @@ pub struct SearchQuery {
 /// A single search result: the indexed file entry plus, for content
 /// matches, an FTS5 snippet with matched terms wrapped in
 /// [`SNIPPET_START`]/[`SNIPPET_END`] markers.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct SearchHit {
     #[serde(flatten)]
     pub entry: FileEntry,
@@ -159,7 +160,7 @@ pub struct SearchHit {
     pub snippet: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct SearchResults {
     pub results: Vec<SearchHit>,
     pub total: usize,
@@ -201,6 +202,13 @@ struct IndexEntry {
 /// unreadable. Never fails — ineligible files just skip content indexing.
 fn read_indexable_content(abs_path: &Path, size: u64, extension: Option<&str>) -> Option<String> {
     let ext = extension?;
+
+    // PDFs and Office documents are binary containers; go through the
+    // extraction pipeline instead of the text sniff below.
+    if crate::services::extract::is_extractable(ext) {
+        return crate::services::extract::extract_text(abs_path, ext);
+    }
+
     if !CONTENT_INDEX_EXTENSIONS.contains(&ext) {
         return None;
     }
@@ -479,7 +487,7 @@ impl SearchIndex for SearchIndexer {
                 params![new, new_name, old],
             )?;
 
-            let children_pattern = format!("{}/\\%", escaped_old);
+            let children_pattern = format!("{}/%", escaped_old);
             let old_prefix_len = old.len() as i64;
 
             conn.execute(
@@ -813,11 +821,9 @@ fn walk_dir_recursive(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
 
-        let rel_path = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .into_owned();
+        let rel_path = crate::services::file_ops::relative_path_string(
+            path.strip_prefix(root).unwrap_or(&path),
+        );
 
         let extension = if is_dir {
             None
