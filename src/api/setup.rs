@@ -9,30 +9,48 @@ use crate::db::user_repo;
 use crate::error::AppError;
 use crate::state::AppState;
 
-#[derive(Debug, Serialize)]
-struct SetupStatusResponse {
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub(crate) struct SetupStatusResponse {
     setup_required: bool,
 }
 
-#[derive(Debug, Deserialize)]
-struct CreateAdminRequest {
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub(crate) struct CreateAdminRequest {
     username: String,
     password: String,
     password_confirm: String,
 }
 
-#[derive(Debug, Serialize)]
-struct CreateAdminResponse {
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub(crate) struct CreateAdminResponse {
     user: user_repo::User,
 }
 
-async fn setup_status(State(state): State<AppState>) -> Json<SetupStatusResponse> {
+#[utoipa::path(
+    get,
+    path = "/api/setup/status",
+    tag = "setup",
+    responses((status = 200, body = SetupStatusResponse))
+)]
+pub(crate) async fn setup_status(State(state): State<AppState>) -> Json<SetupStatusResponse> {
     Json(SetupStatusResponse {
         setup_required: state.setup_guard.is_setup_required(),
     })
 }
 
-async fn create_admin(
+#[utoipa::path(
+    post,
+    path = "/api/setup/admin",
+    tag = "setup",
+    request_body = CreateAdminRequest,
+    responses(
+        (status = 201, body = CreateAdminResponse),
+        (status = 400, body = crate::api::openapi::ErrorBody),
+        (status = 409, body = crate::api::openapi::ErrorBody),
+        (status = 410, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn create_admin(
     State(state): State<AppState>,
     Json(body): Json<CreateAdminRequest>,
 ) -> Result<impl axum::response::IntoResponse, AppError> {

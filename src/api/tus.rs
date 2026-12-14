@@ -77,7 +77,13 @@ fn temp_path(cache_dir: &str, upload_id: &str) -> std::path::PathBuf {
         .join(upload_id)
 }
 
-async fn tus_options() -> impl IntoResponse {
+#[utoipa::path(
+    options,
+    path = "/api/tus",
+    tag = "uploads",
+    responses((status = 204, description = "TUS 1.0.0 capabilities in Tus-Resumable / Tus-Version / Tus-Extension headers"))
+)]
+pub(crate) async fn tus_options() -> impl IntoResponse {
     let mut headers = HeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("tus-resumable"),
@@ -94,7 +100,22 @@ async fn tus_options() -> impl IntoResponse {
     (StatusCode::NO_CONTENT, headers)
 }
 
-async fn create_upload(
+#[utoipa::path(
+    post,
+    path = "/api/tus",
+    tag = "uploads",
+    security(("bearer_auth" = [])),
+    params(
+        ("Upload-Length" = i64, Header, description = "Total upload size in bytes"),
+        ("Upload-Metadata" = String, Header, description = "Base64 key/value pairs; must include `filename`, may include `destination`"),
+    ),
+    responses(
+        (status = 201, description = "Upload created; Location header points at /api/tus/{id}"),
+        (status = 400, body = crate::api::openapi::ErrorBody),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn create_upload(
     State(state): State<AppState>,
     headers: HeaderMap,
     axum::Extension(user): axum::Extension<crate::db::user_repo::User>,
@@ -192,7 +213,19 @@ async fn create_upload(
     Ok((StatusCode::CREATED, resp_headers).into_response())
 }
 
-async fn query_offset(
+#[utoipa::path(
+    head,
+    path = "/api/tus/{id}",
+    tag = "uploads",
+    security(("bearer_auth" = [])),
+    params(("id" = String, Path, description = "Upload id")),
+    responses(
+        (status = 200, description = "Upload-Offset and Upload-Length headers describe the current state"),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 404, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn query_offset(
     State(state): State<AppState>,
     Path(upload_id): Path<String>,
 ) -> Result<Response, AppError> {
@@ -231,7 +264,24 @@ async fn query_offset(
     Ok((StatusCode::OK, headers).into_response())
 }
 
-async fn append_chunk(
+#[utoipa::path(
+    patch,
+    path = "/api/tus/{id}",
+    tag = "uploads",
+    security(("bearer_auth" = [])),
+    params(
+        ("id" = String, Path, description = "Upload id"),
+        ("Upload-Offset" = i64, Header, description = "Byte offset this chunk starts at"),
+    ),
+    request_body(content = String, content_type = "application/offset+octet-stream", description = "Raw chunk bytes"),
+    responses(
+        (status = 204, description = "Chunk appended; Upload-Offset header returns the new offset"),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 404, body = crate::api::openapi::ErrorBody),
+        (status = 409, body = crate::api::openapi::ErrorBody, description = "Offset mismatch"),
+    )
+)]
+pub(crate) async fn append_chunk(
     State(state): State<AppState>,
     Path(upload_id): Path<String>,
     headers: HeaderMap,
@@ -422,7 +472,19 @@ async fn append_chunk(
     Ok((StatusCode::NO_CONTENT, resp_headers).into_response())
 }
 
-async fn cancel_upload(
+#[utoipa::path(
+    delete,
+    path = "/api/tus/{id}",
+    tag = "uploads",
+    security(("bearer_auth" = [])),
+    params(("id" = String, Path, description = "Upload id")),
+    responses(
+        (status = 204, description = "Upload cancelled and temp data removed"),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 404, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn cancel_upload(
     State(state): State<AppState>,
     Path(upload_id): Path<String>,
 ) -> Result<Response, AppError> {

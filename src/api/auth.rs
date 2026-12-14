@@ -115,27 +115,38 @@ pub(crate) fn build_auth_cookie(token: &str, jwt_expiry_hours: u64, secure: bool
     cookie
 }
 
-#[derive(Debug, Deserialize)]
-struct LoginRequest {
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub(crate) struct LoginRequest {
     username: String,
     password: String,
 }
 
-#[derive(Debug, Serialize)]
-struct AuthResponse {
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub(crate) struct AuthResponse {
     user: user_repo::User,
 }
 
-#[derive(Debug, Serialize)]
-struct RefreshResponse {
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub(crate) struct RefreshResponse {
     user: user_repo::User,
 }
 
-#[derive(Debug, Serialize)]
-struct LogoutResponse {
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub(crate) struct LogoutResponse {
     message: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/auth/login",
+    tag = "auth",
+    request_body = LoginRequest,
+    responses(
+        (status = 200, body = AuthResponse, description = "Sets the session cookie"),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 429, body = crate::api::openapi::ErrorBody),
+    )
+)]
 async fn login(
     State(state): State<AppState>,
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
@@ -199,6 +210,12 @@ async fn login(
     }
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/auth/logout",
+    tag = "auth",
+    responses((status = 200, body = LogoutResponse, description = "Clears the session cookie"))
+)]
 async fn logout(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -224,6 +241,16 @@ async fn logout(
     )
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/auth/refresh",
+    tag = "auth",
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, body = RefreshResponse, description = "Rotates the session cookie"),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+    )
+)]
 async fn refresh(
     State(state): State<AppState>,
     headers: HeaderMap,

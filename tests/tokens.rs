@@ -146,6 +146,24 @@ async fn token_endpoints_require_auth() {
 }
 
 #[tokio::test]
+async fn api_token_cannot_create_tokens() {
+    let app = TestApp::spawn().await;
+    let jwt = app.create_admin().await;
+    let created = create_token(&app, &jwt, "phone").await;
+    let token = created["token"].as_str().unwrap();
+
+    let resp = app
+        .client
+        .post(app.url("/api/tokens"))
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "name": "second" }))
+        .send()
+        .await
+        .expect("Failed to send request");
+    assert_eq!(resp.status(), 403);
+}
+
+#[tokio::test]
 async fn token_name_is_required() {
     let app = TestApp::spawn().await;
     let jwt = app.create_admin().await;

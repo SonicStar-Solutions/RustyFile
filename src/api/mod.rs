@@ -6,6 +6,7 @@ pub mod files;
 pub mod health;
 pub mod hls;
 pub mod middleware;
+pub mod openapi;
 pub mod search;
 pub mod setup;
 pub mod thumbs;
@@ -103,6 +104,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .nest("/fs", files::routes(state.clone()))
         .nest("/tokens", tokens::routes(state.clone()))
+        .nest("/openapi.json", openapi::routes(state.clone()))
         // Axum nest doesn't match trailing slash.
         .route("/fs/", get(|| async { Redirect::permanent("/api/fs") }))
         .layer(SetResponseHeaderLayer::overriding(

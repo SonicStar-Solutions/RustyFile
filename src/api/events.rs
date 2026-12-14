@@ -25,7 +25,17 @@ const KEEP_ALIVE_SECS: u64 = 15;
 /// e.g. `{"type":"dir_changed","path":"some/dir"}`. Lagged receivers skip
 /// missed events rather than erroring; the stream ends only when the
 /// broadcast channel closes (shutdown).
-async fn stream_events(
+#[utoipa::path(
+    get,
+    path = "/api/events",
+    tag = "events",
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Server-Sent Events stream of filesystem changes (`FsEvent` JSON payloads)", content_type = "text/event-stream"),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn stream_events(
     State(state): State<AppState>,
     Extension(_user): Extension<user_repo::User>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {

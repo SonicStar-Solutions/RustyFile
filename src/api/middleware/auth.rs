@@ -3,7 +3,7 @@ use axum::http::Request;
 use axum::middleware::Next;
 use axum::response::Response;
 
-use crate::api::auth::{extract_token, validate_token, Claims};
+use crate::api::auth::{extract_token, validate_token};
 use crate::db::{token_repo, user_repo};
 use crate::error::AppError;
 use crate::state::AppState;
@@ -12,9 +12,9 @@ use crate::state::AppState;
 #[derive(Debug, Clone)]
 pub(crate) enum Principal {
     /// Short-lived session JWT (web UI).
-    Jwt(Claims),
+    Jwt,
     /// Personal API token (mobile clients).
-    ApiToken { id: i64 },
+    ApiToken,
 }
 
 pub async fn require_auth(
@@ -39,7 +39,7 @@ pub async fn require_auth(
             .await?
             .ok_or_else(|| AppError::Unauthorized("User not found".into()))?;
 
-        (user, Principal::ApiToken { id: api_token.id })
+        (user, Principal::ApiToken)
     } else {
         let claims = validate_token(&token, &state.jwt_secret, Some(&state.token_blocklist))?;
 
@@ -47,7 +47,7 @@ pub async fn require_auth(
             .await?
             .ok_or_else(|| AppError::Unauthorized("User not found".into()))?;
 
-        (user, Principal::Jwt(claims))
+        (user, Principal::Jwt)
     };
 
     request.extensions_mut().insert(principal);

@@ -13,7 +13,7 @@ use base64::Engine;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
-use crate::api::middleware::auth::require_auth;
+use crate::api::middleware::auth::{require_auth, Principal};
 use crate::db::{token_repo, user_repo};
 use crate::error::AppError;
 use crate::state::AppState;
@@ -24,8 +24,8 @@ const MAX_NAME_LEN: usize = 100;
 /// Characters of the token kept in cleartext for display: `rf_` + 8.
 const DISPLAY_PREFIX_LEN: usize = 11;
 
-#[derive(Debug, Serialize)]
-struct TokenView {
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub(crate) struct TokenView {
     id: i64,
     name: String,
     prefix: String,
@@ -47,21 +47,21 @@ impl From<token_repo::ApiToken> for TokenView {
     }
 }
 
-#[derive(Debug, Serialize)]
-struct TokenListResponse {
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub(crate) struct TokenListResponse {
     tokens: Vec<TokenView>,
 }
 
-#[derive(Debug, Serialize)]
-struct CreatedTokenView {
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub(crate) struct CreatedTokenView {
     #[serde(flatten)]
     view: TokenView,
     /// Plaintext token. Returned only here; it cannot be retrieved again.
     token: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct CreateTokenRequest {
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub(crate) struct CreateTokenRequest {
     name: String,
     /// Lifetime in days. Omitted uses the configured default; 0 = never.
     expires_in_days: Option<u64>,
@@ -77,6 +77,16 @@ fn generate_token() -> String {
     )
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/tokens",
+    tag = "tokens",
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, body = TokenListResponse),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+    )
+)]
 async fn list_tokens(
     State(state): State<AppState>,
     Extension(user): Extension<user_repo::User>,
@@ -87,11 +97,33 @@ async fn list_tokens(
     }))
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/tokens",
+    tag = "tokens",
+    security(("bearer_auth" = [])),
+    request_body = CreateTokenRequest,
+    responses(
+        (status = 201, body = CreatedTokenView, description = "Plaintext token is returned only here"),
+        (status = 400, body = crate::api::openapi::ErrorBody),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 403, body = crate::api::openapi::ErrorBody, description = "Requires a web session JWT"),
+    )
+)]
 async fn create_token(
     State(state): State<AppState>,
     Extension(user): Extension<user_repo::User>,
+    Extension(principal): Extension<Principal>,
     Json(body): Json<CreateTokenRequest>,
 ) -> Result<(StatusCode, Json<CreatedTokenView>), AppError> {
+    // Minting requires a web session: a leaked API token must not be able to
+    // create further tokens.
+    if !matches!(principal, Principal::Jwt) {
+        return Err(AppError::Forbidden(
+            "API token creation requires a web session".into(),
+        ));
+    }
+
     let name = body.name.trim();
     if name.is_empty() {
         return Err(AppError::BadRequest("Token name is required".into()));
@@ -133,6 +165,18 @@ async fn create_token(
     ))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/api/tokens/{id}",
+    tag = "tokens",
+    security(("bearer_auth" = [])),
+    params(("id" = i64, Path, description = "API token id")),
+    responses(
+        (status = 204, description = "Token revoked"),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 404, body = crate::api::openapi::ErrorBody),
+    )
+)]
 async fn revoke_token(
     State(state): State<AppState>,
     Extension(user): Extension<user_repo::User>,

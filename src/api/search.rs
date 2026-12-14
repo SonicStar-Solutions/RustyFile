@@ -8,7 +8,20 @@ use crate::error::AppError;
 use crate::services::search_index::{SearchIndex, SearchQuery, SearchResults};
 use crate::state::AppState;
 
-async fn search(
+#[utoipa::path(
+    get,
+    path = "/api/fs/search",
+    tag = "files",
+    security(("bearer_auth" = [])),
+    params(SearchQuery),
+    responses(
+        (status = 200, body = SearchResults),
+        (status = 400, body = crate::api::openapi::ErrorBody),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 429, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn search(
     State(state): State<AppState>,
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<SearchResults>, AppError> {

@@ -13,8 +13,10 @@ use crate::error::AppError;
 use crate::services::file_ops;
 use crate::state::AppState;
 
-#[derive(Debug, Deserialize)]
-struct DownloadQuery {
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct DownloadQuery {
+    /// Serve the file inline (preview) instead of as an attachment.
     inline: Option<bool>,
 }
 
@@ -96,7 +98,25 @@ pub(crate) fn content_disposition(filename: &str, inline: bool) -> String {
     format!("{disposition_type}; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded}")
 }
 
-async fn download(
+#[utoipa::path(
+    get,
+    path = "/api/fs/download/{path}",
+    tag = "files",
+    security(("bearer_auth" = [])),
+    params(
+        ("path" = String, Path, description = "File path relative to the storage root"),
+        DownloadQuery
+    ),
+    responses(
+        (status = 200, description = "File bytes (supports HTTP Range requests)", content_type = "application/octet-stream"),
+        (status = 304, description = "Not modified (ETag/If-None-Match)"),
+        (status = 400, body = crate::api::openapi::ErrorBody),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 404, body = crate::api::openapi::ErrorBody),
+        (status = 416, description = "Requested range not satisfiable"),
+    )
+)]
+pub(crate) async fn download(
     State(state): State<AppState>,
     Path(user_path): Path<String>,
     Query(query): Query<DownloadQuery>,

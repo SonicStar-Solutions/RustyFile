@@ -15,7 +15,20 @@ use crate::state::AppState;
 /// Segments are immutable for a given source, so clients may cache for a day.
 const SEGMENT_CACHE_CONTROL: &str = "public, max-age=86400, immutable";
 
-async fn playlist(
+#[utoipa::path(
+    get,
+    path = "/api/hls/playlist/{path}",
+    tag = "media",
+    security(("bearer_auth" = [])),
+    params(("path" = String, Path, description = "Video path relative to the storage root")),
+    responses(
+        (status = 200, description = "HLS playlist (M3U8)", content_type = "application/vnd.apple.mpegurl"),
+        (status = 400, body = crate::api::openapi::ErrorBody),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 404, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn playlist(
     State(state): State<AppState>,
     Path(user_path): Path<String>,
     Extension(_user): Extension<user_repo::User>,
@@ -50,7 +63,22 @@ async fn playlist(
         .body(Body::from(m3u8))?)
 }
 
-async fn segment(
+#[utoipa::path(
+    get,
+    path = "/api/hls/segment/{source_key}/{index}",
+    tag = "media",
+    security(("bearer_auth" = [])),
+    params(
+        ("source_key" = String, Path, description = "Source key from the playlist URL"),
+        ("index" = u64, Path, description = "Segment index"),
+    ),
+    responses(
+        (status = 200, description = "MPEG-TS segment", content_type = "video/mp2t"),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 404, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn segment(
     State(state): State<AppState>,
     Path((source_key, index_raw)): Path<(String, String)>,
     Extension(_user): Extension<user_repo::User>,

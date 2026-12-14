@@ -44,7 +44,7 @@ pub(crate) fn sanitize_filename(raw: &str) -> Result<String, AppError> {
     Ok(name)
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct FileEntry {
     pub name: String,
     pub path: String,
@@ -55,7 +55,7 @@ pub struct FileEntry {
     pub extension: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct DirListing {
     pub path: String,
     pub items: Vec<FileEntry>,

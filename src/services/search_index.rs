@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::services::file_ops::FileEntry;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum FileType {
     File,
@@ -121,7 +121,7 @@ fn fts5_match_expr(q: &str) -> Option<String> {
 
 /// What the query is matched against: file names (default), file contents,
 /// or both.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum SearchScope {
     #[default]
@@ -130,7 +130,8 @@ pub enum SearchScope {
     Both,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct SearchQuery {
     pub q: String,
     #[serde(default)]
@@ -151,7 +152,7 @@ pub struct SearchQuery {
 /// A single search result: the indexed file entry plus, for content
 /// matches, an FTS5 snippet with matched terms wrapped in
 /// [`SNIPPET_START`]/[`SNIPPET_END`] markers.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct SearchHit {
     #[serde(flatten)]
     pub entry: FileEntry,
@@ -159,7 +160,7 @@ pub struct SearchHit {
     pub snippet: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct SearchResults {
     pub results: Vec<SearchHit>,
     pub total: usize,

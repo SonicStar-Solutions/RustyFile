@@ -35,9 +35,9 @@ const ZIP_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 /// writer and the HTTP response.
 const ZIP_STREAM_CHANNEL_DEPTH: usize = 8;
 
-#[derive(Debug, Deserialize)]
-struct DownloadBody {
-    paths: Vec<String>,
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub(crate) struct DownloadBody {
+    pub paths: Vec<String>,
 }
 
 /// HTML forms cannot post JSON, so the same endpoint also accepts a
@@ -49,19 +49,20 @@ struct DownloadForm {
     paths: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct DownloadQuery {
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct DownloadQuery {
     path: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct ExtractBody {
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub(crate) struct ExtractBody {
     path: String,
     dest: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
-struct ExtractResponse {
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub(crate) struct ExtractResponse {
     message: String,
     dest: String,
     entries: usize,
@@ -187,7 +188,19 @@ pub(crate) async fn stream_zip_response(
 /// `POST /api/archive/download` — body is either JSON `{"paths": [...]}` or
 /// a urlencoded form with a JSON-encoded `paths` field (native browser
 /// streaming via `<form>` submission).
-async fn download_post(
+#[utoipa::path(
+    post,
+    path = "/api/archive/download",
+    tag = "archive",
+    security(("bearer_auth" = [])),
+    request_body = DownloadBody,
+    responses(
+        (status = 200, description = "ZIP stream of the selected files and directories", content_type = "application/zip"),
+        (status = 400, body = crate::api::openapi::ErrorBody),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn download_post(
     State(state): State<AppState>,
     Extension(_user): Extension<user_repo::User>,
     request: Request<Body>,
@@ -217,7 +230,19 @@ async fn download_post(
 
 /// `GET /api/archive/download?path=<dir>` — single-item variant, handy for
 /// plain links to download a directory.
-async fn download_get(
+#[utoipa::path(
+    get,
+    path = "/api/archive/download",
+    tag = "archive",
+    security(("bearer_auth" = [])),
+    params(DownloadQuery),
+    responses(
+        (status = 200, description = "ZIP stream of the requested directory or file", content_type = "application/zip"),
+        (status = 400, body = crate::api::openapi::ErrorBody),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn download_get(
     State(state): State<AppState>,
     Query(query): Query<DownloadQuery>,
     Extension(_user): Extension<user_repo::User>,
@@ -228,7 +253,21 @@ async fn download_get(
 /// `POST /api/archive/extract` — extracts a `.zip` / `.tar.gz` / `.tgz`
 /// archive on the server. Default destination is a sibling directory named
 /// after the archive. Never overwrites: any conflict aborts with 409.
-async fn extract(
+#[utoipa::path(
+    post,
+    path = "/api/archive/extract",
+    tag = "archive",
+    security(("bearer_auth" = [])),
+    request_body = ExtractBody,
+    responses(
+        (status = 200, body = ExtractResponse),
+        (status = 400, body = crate::api::openapi::ErrorBody),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 404, body = crate::api::openapi::ErrorBody),
+        (status = 409, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn extract(
     State(state): State<AppState>,
     Extension(_user): Extension<user_repo::User>,
     Json(body): Json<ExtractBody>,

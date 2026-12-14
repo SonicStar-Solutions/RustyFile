@@ -12,7 +12,7 @@ use crate::services::file_ops;
 use crate::services::search_index::SearchIndex;
 use crate::state::AppState;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum CreateKind {
     Directory,
@@ -20,7 +20,7 @@ pub(crate) enum CreateKind {
     Unknown,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum SortField {
     #[default]
@@ -32,7 +32,8 @@ pub(crate) enum SortField {
     Unknown,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub(crate) struct BrowseQuery {
     pub content: Option<bool>,
     #[serde(default)]
@@ -40,21 +41,21 @@ pub(crate) struct BrowseQuery {
     pub order: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub(crate) struct CreateBody {
     #[serde(rename = "type")]
     pub kind: CreateKind,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub(crate) struct RenameBody {
     pub destination: String,
     #[serde(default)]
     pub overwrite: bool,
 }
 
-#[derive(Debug, Serialize)]
-struct FileInfoResponse {
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub(crate) struct FileInfoResponse {
     #[serde(flatten)]
     entry: file_ops::FileEntry,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -63,18 +64,62 @@ struct FileInfoResponse {
     subtitles: Option<Vec<String>>,
 }
 
-#[derive(Debug, Serialize)]
-struct MutationResponse {
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub(crate) struct MutationResponse {
     message: String,
 }
 
-async fn browse(
+#[utoipa::path(
+    get,
+    path = "/api/fs",
+    tag = "files",
+    security(("bearer_auth" = [])),
+    params(BrowseQuery),
+    responses(
+        (status = 200, description = "Directory listing (DirListing)"),
+        (status = 400, body = crate::api::openapi::ErrorBody),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 404, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn browse_root(
     State(state): State<AppState>,
-    path: Option<Path<String>>,
     Query(query): Query<BrowseQuery>,
     Extension(_user): Extension<user_repo::User>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let user_path = path.map(|Path(p)| p).unwrap_or_default();
+    browse_inner(state, String::new(), query).await
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/fs/{path}",
+    tag = "files",
+    security(("bearer_auth" = [])),
+    params(
+        ("path" = String, Path, description = "Path relative to the storage root"),
+        BrowseQuery
+    ),
+    responses(
+        (status = 200, description = "Directory listing (DirListing), or file info with optional text content (FileInfoResponse) when `content=true`"),
+        (status = 400, body = crate::api::openapi::ErrorBody),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 404, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn browse(
+    State(state): State<AppState>,
+    Path(user_path): Path<String>,
+    Query(query): Query<BrowseQuery>,
+    Extension(_user): Extension<user_repo::User>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    browse_inner(state, user_path, query).await
+}
+
+async fn browse_inner(
+    state: AppState,
+    user_path: String,
+    query: BrowseQuery,
+) -> Result<Json<serde_json::Value>, AppError> {
     let resolved = file_ops::safe_resolve(&state.canonical_root, &user_path)?;
 
     let metadata = tokio::fs::metadata(&resolved)
@@ -198,7 +243,21 @@ async fn browse(
     }
 }
 
-async fn save_file(
+#[utoipa::path(
+    put,
+    path = "/api/fs/{path}",
+    tag = "files",
+    security(("bearer_auth" = [])),
+    params(("path" = String, Path, description = "Destination path relative to the storage root")),
+    request_body(content = String, content_type = "application/octet-stream", description = "Raw file bytes"),
+    responses(
+        (status = 200, body = MutationResponse),
+        (status = 400, body = crate::api::openapi::ErrorBody),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 404, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn save_file(
     State(state): State<AppState>,
     Path(user_path): Path<String>,
     Extension(_user): Extension<user_repo::User>,
@@ -232,7 +291,21 @@ async fn save_file(
     ))
 }
 
-async fn create(
+#[utoipa::path(
+    post,
+    path = "/api/fs/{path}",
+    tag = "files",
+    security(("bearer_auth" = [])),
+    params(("path" = String, Path, description = "Directory path to create")),
+    request_body = CreateBody,
+    responses(
+        (status = 201, body = MutationResponse),
+        (status = 400, body = crate::api::openapi::ErrorBody),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 409, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn create(
     State(state): State<AppState>,
     Path(user_path): Path<String>,
     Extension(_user): Extension<user_repo::User>,
@@ -270,7 +343,19 @@ async fn create(
     ))
 }
 
-async fn remove(
+#[utoipa::path(
+    delete,
+    path = "/api/fs/{path}",
+    tag = "files",
+    security(("bearer_auth" = [])),
+    params(("path" = String, Path, description = "File or directory to delete")),
+    responses(
+        (status = 200, body = MutationResponse),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 404, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn remove(
     State(state): State<AppState>,
     Path(user_path): Path<String>,
     Extension(_user): Extension<user_repo::User>,
@@ -305,7 +390,22 @@ async fn remove(
     }))
 }
 
-async fn rename_item(
+#[utoipa::path(
+    patch,
+    path = "/api/fs/{path}",
+    tag = "files",
+    security(("bearer_auth" = [])),
+    params(("path" = String, Path, description = "Current path")),
+    request_body = RenameBody,
+    responses(
+        (status = 200, body = MutationResponse),
+        (status = 400, body = crate::api::openapi::ErrorBody),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 404, body = crate::api::openapi::ErrorBody),
+        (status = 409, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn rename_item(
     State(state): State<AppState>,
     Path(user_path): Path<String>,
     Extension(_user): Extension<user_repo::User>,
@@ -341,7 +441,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
     let max_upload = state.config.max_upload_bytes;
 
     Router::new()
-        .route("/", get(browse))
+        .route("/", get(browse_root))
         .route(
             "/{*path}",
             get(browse)

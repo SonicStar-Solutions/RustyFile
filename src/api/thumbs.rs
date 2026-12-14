@@ -15,7 +15,20 @@ use crate::state::AppState;
 /// Thumbnails are content-addressed by source path, so clients may cache for a day.
 const THUMB_CACHE_CONTROL: &str = "public, max-age=86400, immutable";
 
-async fn thumbnail(
+#[utoipa::path(
+    get,
+    path = "/api/thumbs/{path}",
+    tag = "media",
+    security(("bearer_auth" = [])),
+    params(("path" = String, Path, description = "Image path relative to the storage root")),
+    responses(
+        (status = 200, description = "JPEG thumbnail (max 300px, cached)", content_type = "image/jpeg"),
+        (status = 401, body = crate::api::openapi::ErrorBody),
+        (status = 404, body = crate::api::openapi::ErrorBody),
+        (status = 429, body = crate::api::openapi::ErrorBody),
+    )
+)]
+pub(crate) async fn thumbnail(
     State(state): State<AppState>,
     Path(user_path): Path<String>,
     Extension(_user): Extension<user_repo::User>,
