@@ -239,6 +239,15 @@ async fn main() -> anyhow::Result<()> {
         shutdown_token.clone(),
     );
 
+    // Version history retention.
+    rustyfile::services::versions::spawn_cleanup_task(
+        state.db.clone(),
+        state.config.data_dir.clone(),
+        state.config.max_versions_per_file,
+        state.config.version_retention_days,
+        shutdown_token.clone(),
+    );
+
     // HLS segment cleanup (every 30 min, removes dirs older than 2h).
     {
         let hls_dir = state.transcoder.segment_dir().to_path_buf();

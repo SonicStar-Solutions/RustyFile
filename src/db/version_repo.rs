@@ -44,24 +44,29 @@ pub async fn insert(
     let now = chrono::Utc::now().timestamp();
 
     db::interact(pool, move |conn| {
-        let next_version: i64 = conn.query_row(
+        let tx = conn.transaction()?;
+
+        let next_version: i64 = tx.query_row(
             "SELECT COALESCE(MAX(version), 0) + 1 FROM file_versions WHERE path = ?1",
             params![path],
             |row| row.get(0),
         )?;
 
-        conn.execute(
+        tx.execute(
             "INSERT INTO file_versions (path, version, content_hash, size_bytes, created_at) \
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![path, next_version, content_hash, size_bytes, now],
         )?;
 
-        let id = conn.last_insert_rowid();
-        conn.query_row(
+        let id = tx.last_insert_rowid();
+        let entry = tx.query_row(
             &format!("SELECT {VERSION_COLUMNS} FROM file_versions WHERE id = ?1"),
             params![id],
             row_to_entry,
-        )
+        )?;
+
+        tx.commit()?;
+        Ok(entry)
     })
     .await
 }
@@ -180,6 +185,18 @@ pub async fn referenced_hashes(pool: &Pool) -> Result<Vec<String>, AppError> {
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(hashes)
+    })
+    .await
+}
+
+/// All paths that currently have version rows.
+pub async fn distinct_paths(pool: &Pool) -> Result<Vec<String>, AppError> {
+    db::interact(pool, |conn| {
+        let mut stmt = conn.prepare("SELECT DISTINCT path FROM file_versions")?;
+        let paths = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(paths)
     })
     .await
 }

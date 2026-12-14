@@ -52,6 +52,8 @@ impl TestApp {
             api_token_expiry_days: 0,
             changes_retention_days: 30,
             trash_retention_days: 30,
+            max_versions_per_file: 10,
+            version_retention_days: 90,
         };
 
         let pool = create_pool(&config).expect("Failed to create pool");

@@ -1,0 +1,144 @@
+mod helpers;
+
+use helpers::TestApp;
+
+async fn save(app: &TestApp, token: &str, path: &str, content: &str) {
+    let resp = app
+        .client
+        .put(app.url(&format!("/api/fs/{path}")))
+        .bearer_auth(token)
+        .body(content.to_string())
+        .send()
+        .await
+        .expect("Failed to save file");
+    assert_eq!(resp.status(), 200);
+}
+
+async fn list_versions(
+    app: &TestApp,
+    token: &str,
+    path: &str,
+) -> Vec<serde_json::Value> {
+    let resp = app
+        .client
+        .get(app.url(&format!("/api/versions?path={path}")))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("Failed to list versions");
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.expect("Failed to parse versions");
+    body["versions"].as_array().cloned().unwrap_or_default()
+}
+
+async fn download_version(app: &TestApp, token: &str, id: i64) -> String {
+    let resp = app
+        .client
+        .get(app.url(&format!("/api/versions/{id}/download")))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("Failed to download version");
+    assert_eq!(resp.status(), 200);
+    resp.text().await.expect("Failed to read version body")
+}
+
+#[tokio::test]
+async fn versions_require_auth() {
+    let app = TestApp::spawn().await;
+    let resp = app
+        .client
+        .get(app.url("/api/versions?path=a.txt"))
+        .send()
+        .await
+        .expect("Failed to send request");
+    assert_eq!(resp.status(), 401);
+}
+
+#[tokio::test]
+async fn overwrites_create_versions_and_restore_reverses_them() {
+    let app = TestApp::spawn().await;
+    let token = app.create_admin().await;
+
+    save(&app, &token, "v.txt", "one").await;
+    save(&app, &token, "v.txt", "two").await;
+    save(&app, &token, "v.txt", "three").await;
+
+    let versions = list_versions(&app, &token, "v.txt").await;
+    assert_eq!(versions.len(), 2, "two overwrites = two versions");
+    // Newest first: the version holding "two" is the latest.
+    let latest_id = versions[0]["id"].as_i64().unwrap();
+    assert_eq!(download_version(&app, &token, latest_id).await, "two");
+
+    let resp = app
+        .client
+        .post(app.url(&format!("/api/versions/{latest_id}/restore")))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("Failed to restore version");
+    assert_eq!(resp.status(), 200);
+
+    assert_eq!(
+        std::fs::read(app.root_dir.path().join("v.txt")).unwrap(),
+        b"two"
+    );
+
+    // Restoring snapshots the replaced content: "three" is now a version too.
+    let versions = list_versions(&app, &token, "v.txt").await;
+    assert_eq!(versions.len(), 3);
+}
+
+#[tokio::test]
+async fn identical_save_creates_no_version() {
+    let app = TestApp::spawn().await;
+    let token = app.create_admin().await;
+
+    save(&app, &token, "same.txt", "abc").await;
+    save(&app, &token, "same.txt", "abc").await;
+
+    assert!(list_versions(&app, &token, "same.txt").await.is_empty());
+}
+
+#[tokio::test]
+async fn prune_keeps_newest_versions_and_removes_blobs() {
+    let app = TestApp::spawn().await;
+    let token = app.create_admin().await;
+
+    for content in ["v1", "v2", "v3", "v4", "v5"] {
+        save(&app, &token, "p.txt", content).await;
+    }
+    assert_eq!(list_versions(&app, &token, "p.txt").await.len(), 4);
+
+    rustyfile::services::versions::prune(
+        &app.db,
+        &app.data_dir.path().to_string_lossy(),
+        2,
+        0,
+    )
+    .await
+    .expect("Failed to prune versions");
+
+    let versions = list_versions(&app, &token, "p.txt").await;
+    assert_eq!(versions.len(), 2);
+
+    let blobs = std::fs::read_dir(app.data_dir.path().join("versions"))
+        .unwrap()
+        .count();
+    assert_eq!(blobs, 2, "unreferenced payloads should be deleted");
+}
+
+#[tokio::test]
+async fn missing_version_is_404() {
+    let app = TestApp::spawn().await;
+    let token = app.create_admin().await;
+
+    let resp = app
+        .client
+        .get(app.url("/api/versions/999999/download"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("Failed to send request");
+    assert_eq!(resp.status(), 404);
+}

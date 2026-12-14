@@ -1,6 +1,7 @@
 pub mod token_repo;
 pub mod trash_repo;
 pub mod user_repo;
+pub mod version_repo;
 
 use deadpool_sqlite::{Config, Pool, PoolConfig, Runtime};
 use rand::RngCore;
@@ -156,6 +157,15 @@ pub async fn run_migrations(pool: &Pool) -> anyhow::Result<()> {
             conn.execute_batch(include_str!("../../migrations/V9__trash.sql"))?;
             conn.execute(
                 "INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', 9)",
+                [],
+            )?;
+        }
+
+        if current_version < 10 {
+            tracing::info!("Applying migration V10: file versions");
+            conn.execute_batch(include_str!("../../migrations/V10__file_versions.sql"))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', 10)",
                 [],
             )?;
         }

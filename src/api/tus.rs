@@ -432,6 +432,22 @@ pub(crate) async fn append_chunk(
                 .map_err(AppError::Io)?;
         }
 
+        let version_rel = final_path
+            .strip_prefix(&*state.canonical_root)
+            .map(file_ops::relative_path_string)
+            .unwrap_or_default();
+        if let Err(e) = crate::services::versions::snapshot(
+            &state.db,
+            &state.config.data_dir,
+            &final_path,
+            &version_rel,
+            None,
+        )
+        .await
+        {
+            tracing::warn!("Failed to snapshot upload target version: {e}");
+        }
+
         tokio::fs::rename(&tmp, &final_path)
             .await
             .map_err(AppError::Io)?;

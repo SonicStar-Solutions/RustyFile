@@ -14,6 +14,7 @@ pub mod thumbs;
 pub mod tokens;
 pub mod trash;
 pub mod tus;
+pub mod versions;
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
@@ -108,6 +109,7 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/tokens", tokens::routes(state.clone()))
         .nest("/changes", changes::routes(state.clone()))
         .nest("/trash", trash::routes(state.clone()))
+        .nest("/versions", versions::routes(state.clone()))
         .nest("/openapi.json", openapi::routes(state.clone()))
         // Axum nest doesn't match trailing slash.
         .route("/fs/", get(|| async { Redirect::permanent("/api/fs") }))

@@ -114,6 +114,7 @@ pub async fn purge(pool: &Pool, data_dir: &str, id: i64) -> Result<(), AppError>
         .ok_or_else(|| AppError::NotFound("Trash entry not found".into()))?;
 
     remove_payload(data_dir, &entry).await?;
+    let _ = crate::db::version_repo::delete_for_path(pool, &entry.original_path).await;
     trash_repo::delete(pool, id).await?;
     Ok(())
 }
@@ -132,6 +133,7 @@ pub async fn purge_expired(
             tracing::warn!(id = entry.id, "Failed to remove trashed payload: {e}");
             continue;
         }
+        let _ = crate::db::version_repo::delete_for_path(pool, &entry.original_path).await;
         trash_repo::delete(pool, entry.id).await?;
         purged += 1;
     }

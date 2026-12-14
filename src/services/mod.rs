@@ -6,6 +6,7 @@ pub mod search_index;
 pub mod thumbnail;
 pub mod transcoder;
 pub mod trash;
+pub mod versions;
 pub mod watcher;
 
 pub use search_index::SearchIndex;

@@ -352,6 +352,20 @@ pub(crate) async fn save_file(
         file_ops::check_blocked_extension(name, &state.blocked_extensions)?;
     }
 
+    // Snapshot the previous content before overwriting it.
+    let new_hash = blake3::hash(&body).to_hex().to_string();
+    if let Err(e) = crate::services::versions::snapshot(
+        &state.db,
+        &state.config.data_dir,
+        &resolved,
+        &user_path,
+        Some(&new_hash),
+    )
+    .await
+    {
+        tracing::warn!(path = %user_path, "Failed to snapshot file version: {e}");
+    }
+
     file_ops::write_file(&resolved, &body).await?;
 
     if let Some(parent) = resolved.parent() {
