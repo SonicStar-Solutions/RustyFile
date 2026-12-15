@@ -3,8 +3,20 @@ use std::fmt::Write;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
-/// Lifetime of a signed media URL.
+/// Default lifetime of a signed media URL.
 pub const SIGNED_URL_TTL_SECS: u64 = 300;
+/// Shortest lifetime a caller may request.
+pub const MIN_SIGNED_URL_TTL_SECS: u64 = 60;
+/// Longest lifetime a caller may request (covers a feature-length HLS stream).
+pub const MAX_SIGNED_URL_TTL_SECS: u64 = 6 * 60 * 60;
+
+/// Clamps a caller-requested lifetime into the allowed range, defaulting to
+/// [SIGNED_URL_TTL_SECS].
+pub fn clamp_ttl(ttl_secs: Option<u64>) -> u64 {
+    ttl_secs
+        .unwrap_or(SIGNED_URL_TTL_SECS)
+        .clamp(MIN_SIGNED_URL_TTL_SECS, MAX_SIGNED_URL_TTL_SECS)
+}
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -46,11 +58,11 @@ fn decode_hex(value: &str) -> Option<Vec<u8>> {
     Some(output)
 }
 
-/// Signs `path` for `SIGNED_URL_TTL_SECS` starting at `now`, returning
+/// Signs `path` for `ttl_secs` starting at `now`, returning
 /// `(expires_at, signature_hex)`.
-pub fn sign_media_path(secret: &[u8], path: &str, now: u64) -> (u64, String) {
+pub fn sign_media_path(secret: &[u8], path: &str, now: u64, ttl_secs: u64) -> (u64, String) {
     let path = normalize_media_path(path);
-    let exp = now.saturating_add(SIGNED_URL_TTL_SECS);
+    let exp = now.saturating_add(ttl_secs);
 
     let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key length");
     mac.update(canonical_string(path, exp).as_bytes());
@@ -152,9 +164,20 @@ mod tests {
     const SECRET: &[u8] = b"test-secret-key";
 
     #[test]
+    fn ttl_is_clamped_to_the_allowed_range() {
+        assert_eq!(clamp_ttl(None), SIGNED_URL_TTL_SECS);
+        assert_eq!(clamp_ttl(Some(1)), MIN_SIGNED_URL_TTL_SECS);
+        assert_eq!(
+            clamp_ttl(Some(MAX_SIGNED_URL_TTL_SECS + 1)),
+            MAX_SIGNED_URL_TTL_SECS
+        );
+        assert_eq!(clamp_ttl(Some(3600)), 3600);
+    }
+
+    #[test]
     fn signature_round_trip_and_expiry() {
         let now = 1_000;
-        let (exp, sig) = sign_media_path(SECRET, "videos/clip.mp4", now);
+        let (exp, sig) = sign_media_path(SECRET, "videos/clip.mp4", now, SIGNED_URL_TTL_SECS);
         assert_eq!(exp, now + SIGNED_URL_TTL_SECS);
 
         assert!(verify_media_signature(
@@ -190,7 +213,7 @@ mod tests {
     #[test]
     fn signature_is_bound_to_path_and_secret() {
         let now = 1_000;
-        let (exp, sig) = sign_media_path(SECRET, "a/one.txt", now);
+        let (exp, sig) = sign_media_path(SECRET, "a/one.txt", now, SIGNED_URL_TTL_SECS);
 
         assert!(!verify_media_signature(SECRET, "a/two.txt", exp, &sig, now));
         assert!(!verify_media_signature(
@@ -212,7 +235,7 @@ mod tests {
     #[test]
     fn tampered_and_malformed_signatures_are_rejected() {
         let now = 1_000;
-        let (exp, sig) = sign_media_path(SECRET, "file.bin", now);
+        let (exp, sig) = sign_media_path(SECRET, "file.bin", now, SIGNED_URL_TTL_SECS);
 
         let mut tampered = sig.clone();
         let replacement = if tampered.ends_with('0') { '1' } else { '0' };
@@ -229,7 +252,7 @@ mod tests {
     #[test]
     fn paths_are_normalized_and_percent_encoded() {
         let now = 1_000;
-        let (exp, sig) = sign_media_path(SECRET, "/a dir/file+1.txt", now);
+        let (exp, sig) = sign_media_path(SECRET, "/a dir/file+1.txt", now, SIGNED_URL_TTL_SECS);
         assert!(verify_media_signature(
             SECRET,
             "a dir/file+1.txt",

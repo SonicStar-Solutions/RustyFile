@@ -7,7 +7,7 @@ use crate::api::middleware::auth::require_auth;
 use crate::db::user_repo;
 use crate::error::AppError;
 use crate::services::media_sign::{
-    build_signed_download_url, normalize_media_path, now_unix, sign_media_path,
+    build_signed_download_url, clamp_ttl, normalize_media_path, now_unix, sign_media_path,
 };
 use crate::state::AppState;
 
@@ -16,6 +16,9 @@ use crate::state::AppState;
 pub(crate) struct SignMediaQuery {
     /// File or HLS source path relative to the storage root.
     path: String,
+    /// Requested lifetime in seconds (60-21600, default 300). HLS clients
+    /// need a lifetime covering the whole video.
+    ttl_secs: Option<u64>,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -50,7 +53,8 @@ pub(crate) async fn sign_media(
     }
 
     let now = now_unix();
-    let (expires_at, sig) = sign_media_path(&state.jwt_secret, path, now);
+    let ttl = clamp_ttl(query.ttl_secs);
+    let (expires_at, sig) = sign_media_path(&state.jwt_secret, path, now, ttl);
 
     Ok(Json(SignMediaResponse {
         url: build_signed_download_url(path, expires_at, &sig),

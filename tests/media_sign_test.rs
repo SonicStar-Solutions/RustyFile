@@ -75,7 +75,7 @@ async fn expired_signature_is_rejected() {
         .await
         .expect("Failed to read JWT secret");
     let old_now = now_unix().saturating_sub(1_000);
-    let (exp, sig) = sign_media_path(&secret, "clip.txt", old_now);
+    let (exp, sig) = sign_media_path(&secret, "clip.txt", old_now, 300);
     let url = build_signed_download_url("clip.txt", exp, &sig);
 
     let resp = app
@@ -191,7 +191,7 @@ async fn hls_routes_accept_valid_signature_and_require_auth_otherwise() {
     let secret = get_or_create_jwt_secret(&app.db)
         .await
         .expect("Failed to read JWT secret");
-    let (exp, sig) = sign_media_path(&secret, "video.mp4", now_unix());
+    let (exp, sig) = sign_media_path(&secret, "video.mp4", now_unix(), 300);
 
     let playlist = app
         .client

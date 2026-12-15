@@ -1729,6 +1729,17 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "ttl_secs",
+            "in": "query",
+            "description": "Requested lifetime in seconds (60-21600, default 300). HLS clients\nneed a lifetime covering the whole video.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
           }
         ],
         "responses": {
