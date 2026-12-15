@@ -173,8 +173,6 @@ impl VideoTranscoder for HlsTranscoder {
                 "128k",
                 "-f",
                 "mpegts",
-                "-vsync",
-                "cfr",
             ])
             .arg(&segment_path)
             .output()
