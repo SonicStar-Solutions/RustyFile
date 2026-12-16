@@ -13,7 +13,33 @@ use crate::services::transcoder::VideoTranscoder;
 use crate::state::AppState;
 
 /// Segments are immutable for a given source, so clients may cache for a day.
-const SEGMENT_CACHE_CONTROL: &str = "public, max-age=86400, immutable";
+/// Only signed-URL responses may be stored by shared caches.
+const SEGMENT_CACHE_CONTROL_PUBLIC: &str = "public, max-age=86400, immutable";
+const SEGMENT_CACHE_CONTROL_PRIVATE: &str = "private, max-age=86400, immutable";
+
+/// Drops cached HLS sources and their segment directories for a removed or
+/// renamed path (exact match, or descendants when `recursive` is set).
+pub(crate) async fn evict_hls_sources(
+    state: &AppState,
+    removed: &std::path::Path,
+    recursive: bool,
+) {
+    let removed = removed.to_path_buf();
+    let keys: Vec<String> = state
+        .hls_sources
+        .iter()
+        .filter_map(|(key, source)| {
+            let matches =
+                source.path == removed || (recursive && source.path.starts_with(&removed));
+            matches.then(|| key.as_ref().clone())
+        })
+        .collect();
+    for key in keys {
+        state.hls_sources.remove(&key).await;
+        let dir = state.transcoder.segment_dir().join(&key);
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+}
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -77,16 +103,27 @@ pub(crate) async fn playlist(
     let source_key = tokio::task::spawn_blocking(move || transcoder.source_key(&resolved_for_key))
         .await
         .map_err(|e| AppError::Internal(format!("spawn_blocking join error: {e}")))??;
+    let canonical_rel = file_ops::relative_path_string(
+        resolved
+            .strip_prefix(&*state.canonical_root)
+            .unwrap_or(&resolved),
+    );
 
     state
         .hls_sources
-        .insert(source_key.clone(), resolved.clone())
+        .insert(
+            source_key.clone(),
+            crate::state::HlsSource {
+                path: resolved.clone(),
+                rel_path: canonical_rel.clone(),
+            },
+        )
         .await;
 
     let m3u8 = state.transcoder.playlist(&resolved, &source_key).await?;
     let m3u8 = match (auth, signed) {
         (MediaAuth::SignedUrl, Some(signed)) => {
-            rewrite_playlist_segments(&m3u8, source_path, signed.exp, signed.sig)
+            rewrite_playlist_segments(&m3u8, &canonical_rel, signed.exp, signed.sig)
         }
         _ => m3u8,
     };
@@ -125,7 +162,7 @@ pub(crate) async fn segment(
         (Some(path), Some(exp), Some(sig)) => Some(SignedMediaParams { path, exp, sig }),
         _ => None,
     };
-    authorize_media_request(&state, &headers, signed.as_ref()).await?;
+    let auth = authorize_media_request(&state, &headers, signed.as_ref()).await?;
 
     let index_str = index_raw.strip_suffix(".ts").unwrap_or(&index_raw);
 
@@ -139,9 +176,46 @@ pub(crate) async fn segment(
         .await
         .ok_or_else(|| AppError::NotFound("Unknown HLS source".into()))?;
 
+    // A signed URL is scoped to one source path; never let it fetch segments
+    // of a different cached source via its source_key.
+    if auth == MediaAuth::SignedUrl {
+        match signed_path {
+            Some(path) if path == source_path.rel_path => {}
+            _ => {
+                return Err(AppError::Forbidden(
+                    "Signed URL is not valid for this HLS source".into(),
+                ))
+            }
+        }
+    }
+
+    // Cached segments must not outlive the underlying source file, and stale
+    // mappings (e.g. after rename) are evicted on access.
+    let status = tokio::fs::metadata(&source_path.path)
+        .await
+        .ok()
+        .filter(|m| m.is_file()); // existence check
+    if status.is_none() {
+        state.hls_sources.remove(&source_key).await;
+        let _ = tokio::fs::remove_dir_all(state.transcoder.segment_dir().join(&source_key)).await;
+        return Err(AppError::NotFound("HLS source no longer exists".into()));
+    }
+    let fresh_key = {
+        let transcoder = state.transcoder.clone();
+        let path = source_path.path.clone();
+        tokio::task::spawn_blocking(move || transcoder.source_key(&path))
+            .await
+            .map_err(|e| AppError::Internal(format!("spawn_blocking join error: {e}")))?
+            .ok()
+    };
+    if fresh_key.as_deref() != Some(source_key.as_str()) {
+        state.hls_sources.remove(&source_key).await;
+        let _ = tokio::fs::remove_dir_all(state.transcoder.segment_dir().join(&source_key)).await;
+        return Err(AppError::NotFound("HLS source has changed".into()));
+    }
     let segment_path = state
         .transcoder
-        .segment(&source_path, &source_key, segment_index)
+        .segment(&source_path.path, &source_key, segment_index)
         .await?;
 
     let file = tokio::fs::File::open(&segment_path)
@@ -150,12 +224,17 @@ pub(crate) async fn segment(
     let meta = file.metadata().await.map_err(AppError::Io)?;
     let stream = ReaderStream::new(file);
     let body = Body::from_stream(stream);
+    let cache_control = if auth == MediaAuth::SignedUrl {
+        SEGMENT_CACHE_CONTROL_PUBLIC
+    } else {
+        SEGMENT_CACHE_CONTROL_PRIVATE
+    };
 
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "video/mp2t")
         .header(header::CONTENT_LENGTH, meta.len())
-        .header(header::CACHE_CONTROL, SEGMENT_CACHE_CONTROL)
+        .header(header::CACHE_CONTROL, cache_control)
         .body(body)?)
 }
 

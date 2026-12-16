@@ -126,12 +126,32 @@ fn generate_image_thumbnail(
 
     let parent = output.parent().ok_or(ThumbnailError::GenerationFailed)?;
     std::fs::create_dir_all(parent).ok();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
 
     // Write to a temp file, then rename: concurrent readers never see a
     // truncated thumbnail.
     let tmp_name = format!(".rustyfile_tmp_{}", uuid::Uuid::new_v4().as_hyphenated());
     let tmp_path = parent.join(tmp_name);
-    std::fs::write(&tmp_path, buf.into_inner()).map_err(|_| ThumbnailError::GenerationFailed)?;
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|_| ThumbnailError::GenerationFailed)?;
+        file.write_all(&buf.into_inner())
+            .map_err(|_| ThumbnailError::GenerationFailed)?;
+        file.sync_all().ok();
+    }
     if std::fs::rename(&tmp_path, output).is_err() {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(ThumbnailError::GenerationFailed);

@@ -54,7 +54,8 @@ pub(crate) async fn sign_media(
 
     let now = now_unix();
     let ttl = clamp_ttl(query.ttl_secs);
-    let (expires_at, sig) = sign_media_path(&state.jwt_secret, path, now, ttl);
+    let secret = state.media_secret_bytes();
+    let (expires_at, sig) = sign_media_path(&secret, path, now, ttl);
 
     Ok(Json(SignMediaResponse {
         url: build_signed_download_url(path, expires_at, &sig),

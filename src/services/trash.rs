@@ -24,13 +24,24 @@ pub fn trash_dir(data_dir: &str) -> PathBuf {
 pub async fn move_to_trash(
     pool: &Pool,
     data_dir: &str,
+    canonical_root: &Path,
     resolved: &Path,
     rel_path: &str,
 ) -> Result<TrashEntry, AppError> {
+    if resolved == canonical_root {
+        return Err(AppError::Forbidden(
+            "Cannot move the root directory to trash".into(),
+        ));
+    }
     let dir = trash_dir(data_dir);
     tokio::fs::create_dir_all(&dir)
         .await
         .map_err(AppError::Io)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).await;
+    }
 
     let metadata = tokio::fs::symlink_metadata(resolved)
         .await
@@ -116,9 +127,33 @@ pub async fn purge(pool: &Pool, data_dir: &str, id: i64) -> Result<(), AppError>
         .ok_or_else(|| AppError::NotFound("Trash entry not found".into()))?;
 
     remove_payload(data_dir, &entry).await?;
-    let _ = crate::db::version_repo::delete_for_path(pool, &entry.original_path).await;
+    purge_versions_for_path(pool, data_dir, &entry.original_path).await;
     trash_repo::delete(pool, id).await?;
     Ok(())
+}
+
+/// Removes version rows and any now-unreferenced payload blobs for a path.
+async fn purge_versions_for_path(pool: &Pool, data_dir: &str, original_path: &str) {
+    match crate::db::version_repo::delete_for_path(pool, original_path).await {
+        Ok(hashes) if !hashes.is_empty() => {
+            match crate::db::version_repo::referenced_hashes(pool).await {
+                Ok(referenced) => {
+                    let referenced: std::collections::HashSet<String> =
+                        referenced.into_iter().collect();
+                    let dir = crate::services::versions::versions_dir(data_dir);
+                    for hash in hashes {
+                        if referenced.contains(&hash) {
+                            continue;
+                        }
+                        let _ = tokio::fs::remove_file(dir.join(&hash)).await;
+                    }
+                }
+                Err(e) => tracing::warn!("Failed to list referenced version hashes: {e}"),
+            }
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!("Failed to delete file versions for purged path: {e}"),
+    }
 }
 
 /// Permanently deletes entries trashed before `cutoff_ts`. Returns the count.
@@ -131,7 +166,7 @@ pub async fn purge_expired(pool: &Pool, data_dir: &str, cutoff_ts: i64) -> Resul
             tracing::warn!(id = entry.id, "Failed to remove trashed payload: {e}");
             continue;
         }
-        let _ = crate::db::version_repo::delete_for_path(pool, &entry.original_path).await;
+        purge_versions_for_path(pool, data_dir, &entry.original_path).await;
         trash_repo::delete(pool, entry.id).await?;
         purged += 1;
     }
@@ -212,12 +247,29 @@ async fn move_path(source: &Path, destination: &Path) -> Result<(), AppError> {
 }
 
 fn copy_recursively(source: &Path, destination: &Path) -> std::io::Result<()> {
+    copy_recursively_depth(source, destination, 0)
+}
+
+fn copy_recursively_depth(source: &Path, destination: &Path, depth: usize) -> std::io::Result<()> {
+    const MAX_COPY_DEPTH: usize = 64;
+    if depth >= MAX_COPY_DEPTH {
+        return Err(std::io::Error::other("maximum directory depth exceeded"));
+    }
     let metadata = std::fs::symlink_metadata(source)?;
+    // Never follow symlinks: copying a symlink target could read files outside
+    // the storage root.
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
     if metadata.is_dir() {
         std::fs::create_dir_all(destination)?;
         for entry in std::fs::read_dir(source)? {
             let entry = entry?;
-            copy_recursively(&entry.path(), &destination.join(entry.file_name()))?;
+            copy_recursively_depth(
+                &entry.path(),
+                &destination.join(entry.file_name()),
+                depth + 1,
+            )?;
         }
     } else {
         std::fs::copy(source, destination)?;

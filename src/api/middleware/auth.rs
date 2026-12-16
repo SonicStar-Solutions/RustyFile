@@ -3,8 +3,8 @@ use axum::http::{HeaderMap, Request};
 use axum::middleware::Next;
 use axum::response::Response;
 
-use crate::api::auth::{extract_token, validate_token};
-use crate::db::{token_repo, user_repo};
+use crate::api::auth::extract_token;
+use crate::db::{session_repo, token_repo, user_repo};
 use crate::error::AppError;
 use crate::services::media_sign::{now_unix, verify_media_signature};
 use crate::state::AppState;
@@ -12,10 +12,16 @@ use crate::state::AppState;
 /// How the current request authenticated.
 #[derive(Debug, Clone)]
 pub(crate) enum Principal {
-    /// Short-lived session JWT (web UI).
-    Jwt,
-    /// Personal API token (mobile clients).
-    ApiToken,
+    /// Short-lived session JWT (web UI); carries the session family id.
+    Jwt { sid: String },
+    /// Personal API token (mobile clients); carries the token row id.
+    ApiToken { id: i64 },
+}
+
+impl Principal {
+    pub(crate) fn is_jwt(&self) -> bool {
+        matches!(self, Self::Jwt { .. })
+    }
 }
 
 /// Query parameters from a short-lived signed media URL.
@@ -54,18 +60,28 @@ pub(crate) async fn authenticate_headers(
             .await?
             .ok_or_else(|| AppError::Unauthorized("User not found".into()))?;
 
-        (user, Principal::ApiToken)
+        (user, Principal::ApiToken { id: api_token.id })
     } else {
-        let claims = validate_token(&token, &state.jwt_secret, Some(&state.token_blocklist))?;
+        let (claims, user) = crate::api::auth::validate_session_token(state, &token).await?;
 
-        let user = user_repo::find_by_id(&state.db, claims.sub)
-            .await?
-            .ok_or_else(|| AppError::Unauthorized("User not found".into()))?;
-
-        (user, Principal::Jwt)
+        (user, Principal::Jwt { sid: claims.sid })
     };
 
     Ok((user, principal))
+}
+
+/// Re-checks that the credential behind an established request (e.g. a
+/// long-lived SSE stream) is still valid.
+pub(crate) async fn principal_is_active(state: &AppState, principal: &Principal) -> bool {
+    let now = chrono::Utc::now().timestamp();
+    match principal {
+        Principal::Jwt { sid } => session_repo::is_active(&state.db, sid, now)
+            .await
+            .unwrap_or(false),
+        Principal::ApiToken { id } => token_repo::is_active_by_id(&state.db, *id, now)
+            .await
+            .unwrap_or(false),
+    }
 }
 
 /// Authorizes read-only media GETs with either a valid signed URL or normal
@@ -78,7 +94,8 @@ pub(crate) async fn authorize_media_request(
 ) -> Result<MediaAuth, AppError> {
     if let Some(params) = signed {
         let path = crate::services::media_sign::normalize_media_path(params.path);
-        if verify_media_signature(&state.jwt_secret, path, params.exp, params.sig, now_unix()) {
+        let secret = state.media_secret_bytes();
+        if verify_media_signature(&secret, path, params.exp, params.sig, now_unix()) {
             return Ok(MediaAuth::SignedUrl);
         }
     }

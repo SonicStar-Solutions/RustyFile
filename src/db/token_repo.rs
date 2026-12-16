@@ -139,6 +139,19 @@ pub async fn revoke_all(pool: &Pool, user_id: i64) -> Result<usize, AppError> {
     .await
 }
 
+/// Returns whether the token id still exists and has not expired.
+pub async fn is_active_by_id(pool: &Pool, id: i64, now: i64) -> Result<bool, AppError> {
+    let count: i64 = db::interact(pool, move |conn| {
+        conn.query_row(
+            "SELECT COUNT(*) FROM api_tokens WHERE id = ?1 AND (expires_at IS NULL OR expires_at > ?2)",
+            params![id, now],
+            |row| row.get(0),
+        )
+    })
+    .await?;
+    Ok(count > 0)
+}
+
 /// Records token usage, throttled so one token writes at most once a minute.
 pub async fn touch_last_used(pool: &Pool, id: i64, now: i64) -> Result<(), AppError> {
     db::interact(pool, move |conn| {

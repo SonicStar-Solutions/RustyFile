@@ -382,8 +382,16 @@ impl AppConfig {
         }
         if self.trusted_proxies.trim().is_empty() {
             tracing::warn!(
-                "X-Forwarded-For trusted from all sources. \
-                 Set RUSTYFILE_TRUSTED_PROXIES for production."
+                "RUSTYFILE_TRUSTED_PROXIES is empty; forwarding headers are ignored and rate limits use the peer address."
+            );
+        } else if self
+            .trusted_proxies
+            .split(',')
+            .filter(|s| !s.trim().is_empty())
+            .any(|s| s.trim().parse::<std::net::IpAddr>().is_err())
+        {
+            tracing::warn!(
+                "RUSTYFILE_TRUSTED_PROXIES contains invalid IP addresses; those entries are ignored."
             );
         }
     }

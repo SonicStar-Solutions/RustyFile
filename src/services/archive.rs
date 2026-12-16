@@ -214,7 +214,15 @@ fn sanitize_entry_path(name: &str) -> Result<Option<PathBuf>, AppError> {
     let mut relative = PathBuf::new();
     for component in Path::new(name).components() {
         match component {
-            Component::Normal(seg) => relative.push(seg),
+            Component::Normal(seg) => {
+                let segment = seg.to_string_lossy();
+                if !is_safe_component(&segment) {
+                    return Err(AppError::BadRequest(format!(
+                        "Archive entry escapes destination: {name:?}"
+                    )));
+                }
+                relative.push(seg);
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(AppError::BadRequest(format!(
@@ -229,6 +237,55 @@ fn sanitize_entry_path(name: &str) -> Result<Option<PathBuf>, AppError> {
     } else {
         Ok(Some(relative))
     }
+}
+
+/// Rejects path components that Win32 normalization could turn into traversal
+/// or device paths (trailing spaces/dots, colons, reserved device names).
+fn is_safe_component(segment: &str) -> bool {
+    if segment.is_empty()
+        || segment.contains(':')
+        || segment.ends_with(' ')
+        || segment.ends_with('.')
+        || segment.chars().any(|c| c.is_control())
+    {
+        return false;
+    }
+    let stem = segment
+        .split('.')
+        .next()
+        .unwrap_or(segment)
+        .to_ascii_uppercase();
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    !RESERVED.contains(&stem.as_str())
+}
+
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)
+    }
+}
+
+fn open_staged_file(target: &Path) -> std::io::Result<File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(target)
 }
 
 /// Extracts an archive into `dest` without overwriting anything.
@@ -248,6 +305,7 @@ pub(crate) fn extract_archive(
     format: ArchiveFormat,
     archive_path: &Path,
     dest: &Path,
+    blocked_extensions: &HashSet<String>,
 ) -> Result<ExtractReport, AppError> {
     let dest_preexisted = dest.symlink_metadata().is_ok();
     std::fs::create_dir_all(dest).map_err(AppError::Io)?;
@@ -256,11 +314,11 @@ pub(crate) fn extract_archive(
         ".rustyfile_extract_{}",
         uuid::Uuid::new_v4().as_hyphenated()
     ));
-    std::fs::create_dir(&staging).map_err(AppError::Io)?;
+    create_private_dir(&staging).map_err(AppError::Io)?;
 
     let result = match format {
-        ArchiveFormat::Zip => extract_zip_into(archive_path, &staging),
-        ArchiveFormat::TarGz => extract_tar_gz_into(archive_path, &staging),
+        ArchiveFormat::Zip => extract_zip_into(archive_path, &staging, blocked_extensions),
+        ArchiveFormat::TarGz => extract_tar_gz_into(archive_path, &staging, blocked_extensions),
     }
     .and_then(|entries| {
         promote_staged(&staging, dest)?;
@@ -349,30 +407,40 @@ fn write_staged_file<R: Read>(
     rel: &Path,
     reader: R,
     budget: &mut ExtractBudget,
+    blocked_extensions: &HashSet<String>,
 ) -> Result<(), AppError> {
+    // Blocked extension policy applies to archive extraction too.
+    if let Some(name) = rel.file_name().and_then(|n| n.to_str()) {
+        crate::services::file_ops::check_blocked_extension(name, blocked_extensions)?;
+    }
     let target = staging.join(rel);
+    if !target.starts_with(staging) {
+        return Err(AppError::BadRequest(
+            "Archive entry escapes destination".into(),
+        ));
+    }
     if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent).map_err(AppError::Io)?;
+        create_private_dir(parent).map_err(AppError::Io)?;
     }
 
     // create_new: never overwrite, even within the staging area (duplicate
     // entry names in a crafted archive).
-    let mut out = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&target)
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::AlreadyExists => AppError::BadRequest(format!(
-                "Archive contains duplicate entry: {}",
-                rel.display()
-            )),
-            _ => AppError::Io(e),
-        })?;
+    let mut out = open_staged_file(&target).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => AppError::BadRequest(format!(
+            "Archive contains duplicate entry: {}",
+            rel.display()
+        )),
+        _ => AppError::Io(e),
+    })?;
 
     budget.copy_entry(reader, &mut out)
 }
 
-fn extract_zip_into(archive_path: &Path, staging: &Path) -> Result<usize, AppError> {
+fn extract_zip_into(
+    archive_path: &Path,
+    staging: &Path,
+    blocked_extensions: &HashSet<String>,
+) -> Result<usize, AppError> {
     let file = File::open(archive_path).map_err(AppError::Io)?;
     let mut archive = ZipArchive::new(BufReader::new(file))?;
 
@@ -397,9 +465,9 @@ fn extract_zip_into(archive_path: &Path, staging: &Path) -> Result<usize, AppErr
         };
 
         if entry.is_dir() {
-            std::fs::create_dir_all(staging.join(&rel)).map_err(AppError::Io)?;
+            create_private_dir(&staging.join(&rel)).map_err(AppError::Io)?;
         } else {
-            write_staged_file(staging, &rel, entry, &mut budget)?;
+            write_staged_file(staging, &rel, entry, &mut budget, blocked_extensions)?;
         }
         written += 1;
     }
@@ -407,7 +475,11 @@ fn extract_zip_into(archive_path: &Path, staging: &Path) -> Result<usize, AppErr
     Ok(written)
 }
 
-fn extract_tar_gz_into(archive_path: &Path, staging: &Path) -> Result<usize, AppError> {
+fn extract_tar_gz_into(
+    archive_path: &Path,
+    staging: &Path,
+    blocked_extensions: &HashSet<String>,
+) -> Result<usize, AppError> {
     let file = File::open(archive_path).map_err(AppError::Io)?;
     let decoder = flate2::read::GzDecoder::new(BufReader::new(file));
     let mut archive = tar::Archive::new(decoder);
@@ -417,7 +489,7 @@ fn extract_tar_gz_into(archive_path: &Path, staging: &Path) -> Result<usize, App
     let mut seen = 0usize;
 
     for entry in archive.entries().map_err(AppError::Io)? {
-        let entry = entry
+        let mut entry = entry
             .map_err(|e| AppError::BadRequest(format!("Invalid or unsupported archive: {e}")))?;
 
         seen += 1;
@@ -428,19 +500,23 @@ fn extract_tar_gz_into(archive_path: &Path, staging: &Path) -> Result<usize, App
         let entry_type = entry.header().entry_type();
 
         let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
-        let Some(rel) = sanitize_entry_path(&name)? else {
-            continue;
-        };
+        let rel = sanitize_entry_path(&name)?;
 
-        match entry_type {
-            tar::EntryType::Directory => {
-                std::fs::create_dir_all(staging.join(&rel)).map_err(AppError::Io)?;
+        match (entry_type, rel) {
+            (tar::EntryType::Directory, Some(rel)) => {
+                create_private_dir(&staging.join(&rel)).map_err(AppError::Io)?;
+                budget.copy_entry(&mut entry, &mut std::io::sink())?;
             }
-            tar::EntryType::Regular => {
-                write_staged_file(staging, &rel, entry, &mut budget)?;
+            (tar::EntryType::Regular, Some(rel)) => {
+                write_staged_file(staging, &rel, entry, &mut budget, blocked_extensions)?;
             }
-            // Symlinks, hard links, devices, etc. are skipped entirely.
-            _ => continue,
+            // Symlinks, hard links, devices, skipped paths and empty names are
+            // skipped, but their decompressed bytes still count toward the
+            // archive budget so they cannot smuggle unlimited data past it.
+            _ => {
+                budget.copy_entry(&mut entry, &mut std::io::sink())?;
+                continue;
+            }
         }
         written += 1;
     }
@@ -506,6 +582,23 @@ mod tests {
             sanitize_entry_path("a\0b.txt").unwrap_err(),
             AppError::BadRequest(_)
         ));
+    }
+
+    #[test]
+    fn sanitize_rejects_win32_normalized_traversal() {
+        for name in [
+            ".. /escape.txt",
+            "dir/.. /escape.txt",
+            "a./b.txt",
+            "CON",
+            "dir/NUL.txt",
+            "a:b.txt",
+        ] {
+            assert!(
+                sanitize_entry_path(name).is_err(),
+                "{name:?} was not rejected"
+            );
+        }
     }
 
     #[test]

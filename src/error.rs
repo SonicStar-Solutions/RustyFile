@@ -160,10 +160,7 @@ impl IntoResponse for AppError {
                 "Checksum mismatch".into(),
             ),
             Self::SetupRequired => (StatusCode::PRECONDITION_REQUIRED, "Setup required".into()),
-            Self::SetupExpired => (
-                StatusCode::GONE,
-                "Setup window expired. Restart the server to reopen the setup window.".into(),
-            ),
+            Self::SetupExpired => (StatusCode::GONE, "Setup window expired.".into()),
             Self::TooManyRequests(msg) => {
                 tracing::warn!("Rate limited: {msg}");
                 (StatusCode::TOO_MANY_REQUESTS, msg)

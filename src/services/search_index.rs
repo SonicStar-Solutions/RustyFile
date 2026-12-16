@@ -338,8 +338,33 @@ impl SearchIndex for SearchIndexer {
     }
 
     async fn upsert(&self, rel_path: &str) -> anyhow::Result<()> {
-        let abs_path = self.canonical_root.join(rel_path);
-        let rel_path = rel_path.to_string();
+        // Reject absolute paths and any parent/root/prefix component, then
+        // resolve through the root jail so symlinks and non-existent tails stay
+        // inside canonical_root.
+        use std::path::Component;
+        if rel_path.as_bytes().contains(&0)
+            || rel_path.contains('\\')
+            || Path::new(rel_path).is_absolute()
+            || Path::new(rel_path).components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            tracing::warn!(path = %rel_path, "Search indexer rejected path outside root");
+            return Ok(());
+        }
+        let Ok(abs_path) = crate::services::file_ops::safe_resolve(&self.canonical_root, rel_path)
+        else {
+            tracing::warn!(path = %rel_path, "Search indexer skipped path escaping root");
+            return Ok(());
+        };
+        let rel_path = crate::services::file_ops::relative_path_string(
+            abs_path
+                .strip_prefix(&*self.canonical_root)
+                .unwrap_or(&abs_path),
+        );
 
         let entry = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<IndexEntry>> {
             // symlink_metadata never follows links — symlinks are not indexed
@@ -453,7 +478,7 @@ impl SearchIndex for SearchIndexer {
 
     async fn remove_prefix(&self, rel_prefix: &str) -> anyhow::Result<()> {
         let exact = rel_prefix.to_string();
-        let like_pattern = format!("{}/\\%", escape_like(rel_prefix));
+        let like_pattern = format!("{}/%", escape_like(rel_prefix));
 
         crate::db::interact(&self.db, move |conn| {
             conn.execute(

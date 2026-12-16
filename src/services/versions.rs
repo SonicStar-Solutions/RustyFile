@@ -38,6 +38,11 @@ pub async fn snapshot(
     tokio::fs::create_dir_all(&dir)
         .await
         .map_err(AppError::Io)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).await;
+    }
 
     // Stream into a temp file while hashing, so large files never sit in
     // memory.
@@ -88,6 +93,10 @@ pub async fn restore(
     }
 
     let target = crate::services::file_ops::safe_resolve(canonical_root, &entry.path)?;
+    let canonical_rel = target
+        .strip_prefix(canonical_root)
+        .map(crate::services::file_ops::relative_path_string)
+        .unwrap_or_else(|_| entry.path.clone());
 
     if let Some(parent) = target.parent() {
         tokio::fs::create_dir_all(parent)
@@ -96,15 +105,27 @@ pub async fn restore(
     }
 
     // Keep the content being replaced.
-    snapshot(pool, data_dir, &target, &entry.path, None).await?;
+    snapshot(pool, data_dir, &target, &canonical_rel, None).await?;
 
     let tmp = target.with_file_name(format!(".rustyfile_tmp_{}", uuid::Uuid::new_v4()));
-    tokio::fs::copy(&source, &tmp).await.map_err(AppError::Io)?;
+    {
+        let mut src = tokio::fs::File::open(&source).await.map_err(AppError::Io)?;
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut dst = opts.open(&tmp).await.map_err(AppError::Io)?;
+        tokio::io::copy(&mut src, &mut dst)
+            .await
+            .map_err(AppError::Io)?;
+        dst.flush().await.map_err(AppError::Io)?;
+        dst.sync_all().await.map_err(AppError::Io)?;
+    }
     tokio::fs::rename(&tmp, &target)
         .await
         .map_err(AppError::Io)?;
 
-    Ok(entry.path)
+    Ok(canonical_rel)
 }
 
 /// Removes version rows and payload blobs according to the retention policy.
@@ -182,10 +203,13 @@ pub fn spawn_cleanup_task(
 
 /// Copies `source` to `destination` while hashing. Returns (hex hash, bytes).
 async fn copy_and_hash(source: &Path, destination: &Path) -> Result<(String, u64), AppError> {
+    use tokio::io::AsyncWriteExt;
     let mut src = tokio::fs::File::open(source).await.map_err(AppError::Io)?;
-    let mut dst = tokio::fs::File::create(destination)
-        .await
-        .map_err(AppError::Io)?;
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut dst = opts.open(destination).await.map_err(AppError::Io)?;
 
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; COPY_BUF_BYTES];

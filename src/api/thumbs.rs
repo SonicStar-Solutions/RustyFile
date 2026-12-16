@@ -13,8 +13,9 @@ use crate::services::file_ops;
 use crate::services::thumbnail::ThumbnailGenerator;
 use crate::state::AppState;
 
-/// Thumbnails are content-addressed by source path, so clients may cache for a day.
-const THUMB_CACHE_CONTROL: &str = "public, max-age=86400, immutable";
+/// Thumbnails are content-addressed by source path, so clients may cache for a
+/// day, but only privately (never in shared caches).
+const THUMB_CACHE_CONTROL: &str = "private, max-age=86400, immutable";
 
 /// Thumbnail edge sizes the server is willing to generate.
 const ALLOWED_SIZES: [u32; 5] = [64, 128, 256, 300, 512];

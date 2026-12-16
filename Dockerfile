@@ -1,6 +1,6 @@
 # Stage 1: Build frontend
 FROM node:22-alpine AS frontend
-RUN npm install -g pnpm
+RUN npm install -g pnpm@12.29.0
 WORKDIR /app/frontend
 COPY frontend/pnpm-lock.yaml .
 RUN pnpm fetch --frozen-lockfile

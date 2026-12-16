@@ -1,7 +1,7 @@
 mod helpers;
 
 use helpers::TestApp;
-use rustyfile::db::get_or_create_jwt_secret;
+use rustyfile::db::get_or_create_media_secret;
 use rustyfile::services::media_sign::{build_signed_download_url, now_unix, sign_media_path};
 
 async fn request_signed_url(app: &TestApp, token: &str, path: &str) -> serde_json::Value {
@@ -71,9 +71,9 @@ async fn expired_signature_is_rejected() {
     let _ = app.create_admin().await;
     app.write_file("clip.txt", b"expired");
 
-    let secret = get_or_create_jwt_secret(&app.db)
+    let secret = get_or_create_media_secret(&app.db)
         .await
-        .expect("Failed to read JWT secret");
+        .expect("Failed to read media secret");
     let old_now = now_unix().saturating_sub(1_000);
     let (exp, sig) = sign_media_path(&secret, "clip.txt", old_now, 300);
     let url = build_signed_download_url("clip.txt", exp, &sig);
@@ -188,9 +188,9 @@ async fn hls_routes_accept_valid_signature_and_require_auth_otherwise() {
         .expect("Failed to call unsigned playlist");
     assert_eq!(unsigned.status(), 401);
 
-    let secret = get_or_create_jwt_secret(&app.db)
+    let secret = get_or_create_media_secret(&app.db)
         .await
-        .expect("Failed to read JWT secret");
+        .expect("Failed to read media secret");
     let (exp, sig) = sign_media_path(&secret, "video.mp4", now_unix(), 300);
 
     let playlist = app
@@ -230,4 +230,28 @@ async fn hls_routes_accept_valid_signature_and_require_auth_otherwise() {
         .await
         .expect("Failed to call segment with mismatched path");
     assert_eq!(bad_segment.status(), 401);
+}
+
+#[tokio::test]
+async fn logout_invalidates_preexisting_signed_media_urls() {
+    let app = TestApp::spawn().await;
+    let token = app.create_admin().await;
+    app.write_file("clip.txt", b"private media");
+    let body = request_signed_url(&app, &token, "clip.txt").await;
+    let url = body["url"].as_str().unwrap().to_string();
+
+    let ok = app.client.get(app.url(&url)).send().await.unwrap();
+    assert_eq!(ok.status(), 200);
+
+    let logout = app
+        .client
+        .post(app.url("/api/auth/logout"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), 200);
+
+    let after = app.client.get(app.url(&url)).send().await.unwrap();
+    assert_eq!(after.status(), 401);
 }

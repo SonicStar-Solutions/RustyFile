@@ -173,10 +173,23 @@ pub(crate) async fn create_upload(
     let expiry_hours = state.config.tus_expiry_hours;
 
     let tmp = temp_path(&cache_dir, &upload_id);
-    tokio::fs::create_dir_all(tmp.parent().unwrap())
+    let uploads_dir = tmp.parent().unwrap();
+    tokio::fs::create_dir_all(uploads_dir)
         .await
         .map_err(AppError::Io)?;
-    tokio::fs::File::create(&tmp).await.map_err(AppError::Io)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ =
+            tokio::fs::set_permissions(uploads_dir, std::fs::Permissions::from_mode(0o700)).await;
+    }
+    {
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        opts.open(&tmp).await.map_err(AppError::Io)?;
+    }
 
     let expires_at = chrono::Utc::now() + chrono::Duration::hours(expiry_hours as i64);
     let expires_str = expires_at.to_rfc3339();

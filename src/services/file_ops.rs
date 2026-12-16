@@ -7,18 +7,27 @@ use serde::Serialize;
 use crate::error::AppError;
 
 /// Returns `Err` if the filename's extension is in the pre-parsed blocked set.
+/// Also catches leading-dot names such as `.php` (for which `Path::extension`
+/// is `None`) and trailing spaces/dots normalized by Windows.
 pub fn check_blocked_extension(filename: &str, blocked: &HashSet<String>) -> Result<(), AppError> {
-    let ext = Path::new(filename)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| format!(".{}", e.to_lowercase()));
+    let lower = filename.to_ascii_lowercase();
+    let trimmed = lower.trim_end_matches([' ', '.']);
+    let blocked_match = blocked.iter().find(|ext| {
+        let ext = ext.as_str();
+        !ext.is_empty()
+            && (trimmed == ext
+                || trimmed.ends_with(ext)
+                || Path::new(trimmed)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| format!(".{e}") == ext)
+                    .unwrap_or(false))
+    });
 
-    if let Some(ref ext) = ext {
-        if blocked.contains(ext) {
-            return Err(AppError::BadRequest(format!(
-                "File type '{ext}' is not allowed"
-            )));
-        }
+    if let Some(ext) = blocked_match {
+        return Err(AppError::BadRequest(format!(
+            "File type '{ext}' is not allowed"
+        )));
     }
     Ok(())
 }
@@ -520,6 +529,15 @@ mod tests {
 
         let err = safe_resolve(&root, "escape/secret.txt").unwrap_err();
         assert!(matches!(err, AppError::Forbidden(_)));
+    }
+
+    #[test]
+    fn blocked_extension_catches_leading_dot_and_trailing_space() {
+        let blocked = HashSet::from([".php".to_string(), ".exe".to_string()]);
+        assert!(check_blocked_extension(".php", &blocked).is_err());
+        assert!(check_blocked_extension("shell.PHP", &blocked).is_err());
+        assert!(check_blocked_extension("a.php ", &blocked).is_err());
+        assert!(check_blocked_extension("notes.txt", &blocked).is_ok());
     }
 
     #[cfg(unix)]

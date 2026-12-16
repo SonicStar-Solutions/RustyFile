@@ -111,7 +111,7 @@ RustyFile is a single-owner drive designed to back a custom mobile app (the refe
 4. Sync incrementally: keep the last change id and call `GET /api/changes?since=<cursor>`; when the response has `reset: true`, re-list the tree and continue from `next_cursor`.
 5. Upload large files with TUS (`/api/tus`) for resumability; send `If-Match` with the ETag from file info when saving edits.
 
-API tokens can browse and modify files, but cannot mint new tokens, change the password, or manage 2FA -- those require a web session (JWT).
+API tokens can browse and modify files, but cannot mint or manage tokens, change the password, or manage 2FA -- those require a web session (JWT).
 
 ## Configuration
 
@@ -389,7 +389,7 @@ frontend/                  -- React 19 + TypeScript + Vite + Tailwind CSS SPA
 - `X-Content-Type-Options: nosniff`, `X-Frame-Options`
 - `Cache-Control: no-store` on API responses (except thumbnails/HLS which are `immutable`), `private` on downloads
 - Atomic writes via temp file + rename (no corruption on crash)
-- 5-minute setup timeout, then locked until restart
+- 5-minute first-run setup timeout persisted across restarts; once expired, no admin can be created without an operator reset
 - Explicit CORS method/header allowlist
 - Client IP logging via X-Forwarded-For / X-Real-IP with trusted proxy validation
 - HttpOnly, SameSite=Strict auth cookies with optional Secure flag

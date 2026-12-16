@@ -244,16 +244,17 @@ pub(crate) async fn unused_recovery_codes(
     .await
 }
 
-pub(crate) async fn mark_recovery_code_used(pool: &Pool, id: i64) -> Result<(), AppError> {
+/// Consumes a recovery code only if it has not been used yet.
+pub(crate) async fn mark_recovery_code_used(pool: &Pool, id: i64) -> Result<bool, AppError> {
     let now = chrono::Utc::now().timestamp();
-    db::interact(pool, move |conn| {
+    let changed = db::interact(pool, move |conn| {
         conn.execute(
-            "UPDATE recovery_codes SET used_at = ?1 WHERE id = ?2",
+            "UPDATE recovery_codes SET used_at = ?1 WHERE id = ?2 AND used_at IS NULL",
             rusqlite::params![now, id],
-        )?;
-        Ok(())
+        )
     })
-    .await
+    .await?;
+    Ok(changed == 1)
 }
 
 pub(crate) async fn update_password(

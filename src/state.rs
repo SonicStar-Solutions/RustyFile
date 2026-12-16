@@ -2,8 +2,8 @@ use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use deadpool_sqlite::Pool;
 use governor::clock::DefaultClock;
@@ -17,11 +17,17 @@ use crate::services::thumbnail::ThumbWorker;
 use crate::services::transcoder::HlsTranscoder;
 use crate::services::watcher::FsEvent;
 
-pub type HlsSources = moka::future::Cache<String, PathBuf>;
+/// A cached HLS source: resolved filesystem path plus the canonical
+/// root-relative path used to bind signed segment URLs to this source.
+#[derive(Debug, Clone)]
+pub struct HlsSource {
+    pub path: PathBuf,
+    pub rel_path: String,
+}
+
+pub type HlsSources = moka::future::Cache<String, HlsSource>;
 
 pub type IpRateLimiter = RateLimiter<String, DashMapStateStore<String>, DefaultClock>;
-
-pub type TokenBlocklist = moka::future::Cache<String, ()>;
 
 pub fn new_rate_limiter(max_requests: NonZeroU32, window_secs: u64) -> Arc<IpRateLimiter> {
     let period_ms = (window_secs * 1000) / max_requests.get() as u64;
@@ -66,8 +72,12 @@ pub struct AppState {
     pub config: Arc<AppConfig>,
     pub setup_guard: Arc<SetupGuard>,
     pub jwt_secret: Arc<[u8]>,
+    /// Media URL signing key, rotated whenever credentials are revoked.
+    pub media_secret: Arc<RwLock<Arc<[u8]>>>,
     pub canonical_root: Arc<PathBuf>,
     pub login_limiter: Arc<IpRateLimiter>,
+    /// Per-account limiter for TOTP / recovery-code / re-auth attempts.
+    pub account_limiter: Arc<IpRateLimiter>,
     /// Timing-attack-safe login failures.
     pub dummy_hash: Arc<str>,
     pub dir_cache: DirCache,
@@ -75,24 +85,56 @@ pub struct AppState {
     pub transcoder: HlsTranscoder,
     pub hls_sources: HlsSources,
     pub search_indexer: SearchIndexer,
-    pub token_blocklist: TokenBlocklist,
     pub api_limiter: Arc<IpRateLimiter>,
+    /// Bounds concurrent archive extraction / download work.
+    pub archive_semaphore: Arc<tokio::sync::Semaphore>,
     /// Pre-parsed set of blocked upload extensions (parsed once at startup).
     pub blocked_extensions: Arc<HashSet<String>>,
     /// Broadcasts filesystem change events to live (SSE) subscribers.
     pub fs_events: tokio::sync::broadcast::Sender<FsEvent>,
 }
 
+impl AppState {
+    pub fn media_secret_bytes(&self) -> Arc<[u8]> {
+        self.media_secret
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+/// Rotates the media URL signing key in persistent storage and in memory,
+/// invalidating every previously minted signed media URL.
+pub async fn rotate_media_secret(state: &AppState) -> Result<(), crate::error::AppError> {
+    let secret = crate::db::rotate_secret(&state.db, "media_secret").await?;
+    let mut guard = state
+        .media_secret
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = Arc::from(secret.into_boxed_slice());
+    Ok(())
+}
+
 pub struct SetupGuard {
     admin_created: AtomicBool,
-    deadline: Instant,
+    /// Absolute unix timestamp after which first-run setup is closed.
+    deadline_secs: i64,
 }
 
 impl SetupGuard {
     pub fn new(timeout_minutes: u64) -> Self {
+        let deadline_secs =
+            chrono::Utc::now().timestamp() + (timeout_minutes as i64).saturating_mul(60);
         Self {
             admin_created: AtomicBool::new(false),
-            deadline: Instant::now() + Duration::from_secs(timeout_minutes * 60),
+            deadline_secs,
+        }
+    }
+
+    pub fn from_deadline(deadline_secs: i64) -> Self {
+        Self {
+            admin_created: AtomicBool::new(false),
+            deadline_secs,
         }
     }
 
@@ -101,7 +143,20 @@ impl SetupGuard {
     }
 
     pub fn is_setup_allowed(&self) -> bool {
-        !self.admin_created.load(Ordering::Acquire) && Instant::now() < self.deadline
+        !self.admin_created.load(Ordering::Acquire)
+            && chrono::Utc::now().timestamp() < self.deadline_secs
+    }
+
+    /// Atomically claims the setup slot so only one request can hash/insert.
+    pub fn try_claim(&self) -> bool {
+        self.admin_created
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Releases a claim when setup failed before creating an admin.
+    pub fn release_claim(&self) {
+        self.admin_created.store(false, Ordering::Release);
     }
 
     pub fn mark_complete(&self) {

@@ -41,20 +41,11 @@ const REQUEST_TIMEOUT_SECS: u64 = 30;
 /// chunks from slow links, so those routes get a much longer timeout.
 const SLOW_REQUEST_TIMEOUT_SECS: u64 = 300;
 
-fn parse_trusted_proxies(config_value: &str) -> Option<Vec<IpAddr>> {
-    let trimmed = config_value.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let addrs: Vec<IpAddr> = trimmed
+fn parse_trusted_proxies(config_value: &str) -> Vec<IpAddr> {
+    config_value
         .split(',')
         .filter_map(|s| s.trim().parse::<IpAddr>().ok())
-        .collect();
-    if addrs.is_empty() {
-        None
-    } else {
-        Some(addrs)
-    }
+        .collect()
 }
 
 pub(crate) fn extract_client_ip(
@@ -65,27 +56,38 @@ pub(crate) fn extract_client_ip(
     let peer_ip = peer_addr.map(|a| a.ip());
     let trusted = parse_trusted_proxies(trusted_proxies);
 
-    let should_trust_headers = match (&trusted, peer_ip) {
-        (None, _) => true,
-        (Some(list), Some(ip)) => list.contains(&ip),
-        (Some(_), None) => false,
-    };
+    // Forwarding headers are only honored when the direct peer is a configured
+    // trusted proxy. An empty or malformed list trusts no peer.
+    let should_trust_headers = matches!(
+        (peer_ip, trusted.is_empty()),
+        (Some(ip), false) if trusted.contains(&ip)
+    );
 
     if should_trust_headers {
-        if let Some(forwarded) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .map(|s| s.trim().to_string())
-        {
-            return forwarded;
+        if let Some(forwarded) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            // Walk right-to-left: the rightmost address was added by the
+            // nearest trusted proxy; return the first untrusted hop.
+            for candidate in forwarded
+                .rsplit(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let Ok(ip) = candidate.parse::<IpAddr>() else {
+                    continue;
+                };
+                if !trusted.contains(&ip) {
+                    return ip.to_string();
+                }
+            }
         }
         if let Some(real_ip) = headers
             .get("x-real-ip")
             .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
+            .and_then(|v| v.trim().parse::<IpAddr>().ok())
         {
-            return real_ip;
+            if !trusted.contains(&real_ip) {
+                return real_ip.to_string();
+            }
         }
     }
 
@@ -99,7 +101,7 @@ pub fn build_router(state: AppState) -> Router {
 
     let cached_api_routes = Router::new()
         .nest("/health", health::routes())
-        .nest("/setup", setup::routes())
+        .nest("/setup", setup::routes(state.clone()))
         .nest("/auth", auth::routes(state.clone()))
         .nest(
             "/fs/search",
@@ -160,7 +162,7 @@ pub fn build_router(state: AppState) -> Router {
             tracing::info_span!(
                 "request",
                 method = %request.method(),
-                uri = %request.uri(),
+                path = %request.uri().path(),
                 client_ip = %client_ip,
             )
         });
@@ -316,17 +318,24 @@ mod tests {
     }
 
     #[test]
-    fn no_trusted_proxies_trusts_headers() {
+    fn no_trusted_proxies_ignores_headers() {
         let headers = xff("1.2.3.4");
         let ip = extract_client_ip(&headers, peer("10.0.0.1:9999"), "");
-        assert_eq!(ip, "1.2.3.4");
+        assert_eq!(ip, "10.0.0.1");
     }
 
     #[test]
-    fn xff_chain_uses_first_hop() {
+    fn xff_chain_uses_rightmost_untrusted_hop() {
         let headers = xff("1.2.3.4, 5.6.7.8, 9.10.11.12");
         let ip = extract_client_ip(&headers, peer("10.0.0.1:9999"), "10.0.0.1");
-        assert_eq!(ip, "1.2.3.4");
+        assert_eq!(ip, "9.10.11.12");
+    }
+
+    #[test]
+    fn malformed_trusted_list_fails_closed() {
+        let headers = xff("1.2.3.4");
+        let ip = extract_client_ip(&headers, peer("10.0.0.1:9999"), "not-an-ip");
+        assert_eq!(ip, "10.0.0.1");
     }
 
     #[test]

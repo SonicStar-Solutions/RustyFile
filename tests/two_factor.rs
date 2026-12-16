@@ -4,6 +4,10 @@ use helpers::TestApp;
 use totp_rs::{Algorithm, Secret, TOTP};
 
 fn totp_code(secret: &str) -> String {
+    totp_code_offset(secret, 0)
+}
+
+fn totp_code_offset(secret: &str, offset_steps: i64) -> String {
     let totp = TOTP::new(
         Algorithm::SHA1,
         6,
@@ -14,7 +18,28 @@ fn totp_code(secret: &str) -> String {
         "admin".into(),
     )
     .unwrap();
-    totp.generate_current().unwrap()
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let step = (now / 30) as i64 + offset_steps;
+    totp.generate((step as u64) * 30)
+}
+
+fn token_from_response(resp: &reqwest::Response) -> String {
+    let cookie = resp
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .expect("Set-Cookie missing")
+        .to_str()
+        .unwrap();
+    cookie
+        .split(';')
+        .next()
+        .unwrap()
+        .strip_prefix("rustyfile_token=")
+        .unwrap()
+        .to_string()
 }
 
 async fn login(app: &TestApp, body: serde_json::Value) -> reqwest::Response {
@@ -130,17 +155,29 @@ async fn two_factor_enable_login_and_recovery() {
     .await;
     assert_eq!(resp.status(), 401);
 
-    // Valid OTP: accepted.
-    let resp = login(
+    // Valid OTP: accepted (next time-step; the enable code's step is consumed).
+    let login_resp = login(
         &app,
         serde_json::json!({
             "username": "admin",
             "password": "supersecure1",
-            "otp": totp_code(&secret)
+            "otp": totp_code_offset(&secret, 1)
         }),
     )
     .await;
-    assert_eq!(resp.status(), 200);
+    assert_eq!(login_resp.status(), 200);
+
+    // Reusing the same TOTP code is rejected.
+    let replay = login(
+        &app,
+        serde_json::json!({
+            "username": "admin",
+            "password": "supersecure1",
+            "otp": totp_code_offset(&secret, 1)
+        }),
+    )
+    .await;
+    assert_eq!(replay.status(), 401);
 
     // Recovery code works exactly once.
     let resp = login(
@@ -181,21 +218,41 @@ async fn disable_two_factor() {
     let body: serde_json::Value = resp.json().await.unwrap();
     let secret = body["secret"].as_str().unwrap().to_string();
 
-    app.client
+    let enable_resp = app
+        .client
         .post(app.url("/api/auth/2fa/enable"))
         .bearer_auth(&jwt)
         .json(&serde_json::json!({ "code": totp_code(&secret) }))
         .send()
         .await
         .unwrap();
+    assert_eq!(enable_resp.status(), 200);
+    let enable_body: serde_json::Value = enable_resp.json().await.unwrap();
+    let recovery_code = enable_body["recovery_codes"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Enabling 2FA revokes earlier sessions; log in again for a fresh session.
+    let login_resp = login(
+        &app,
+        serde_json::json!({
+            "username": "admin",
+            "password": "supersecure1",
+            "otp": totp_code_offset(&secret, 1)
+        }),
+    )
+    .await;
+    assert_eq!(login_resp.status(), 200);
+    let fresh_jwt = token_from_response(&login_resp);
 
     let resp = app
         .client
         .post(app.url("/api/auth/2fa/disable"))
-        .bearer_auth(&jwt)
+        .bearer_auth(&fresh_jwt)
         .json(&serde_json::json!({
             "password": "supersecure1",
-            "otp": totp_code(&secret)
+            "recovery_code": recovery_code
         }))
         .send()
         .await

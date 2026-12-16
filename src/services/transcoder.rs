@@ -5,6 +5,9 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 const HASH_PREFIX_LEN: usize = 24;
+/// Upper bound on a playable duration (24 hours) so a crafted container
+/// duration cannot force a multi-gigabyte playlist allocation.
+const MAX_PLAYLIST_DURATION_SECS: f64 = 24.0 * 60.0 * 60.0;
 
 #[async_trait::async_trait]
 pub trait VideoTranscoder: Send + Sync {
@@ -99,7 +102,16 @@ impl VideoTranscoder for HlsTranscoder {
     async fn playlist(&self, source: &Path, source_key: &str) -> Result<String, TranscodeError> {
         let duration = self.probe_duration(source).await?;
         let seg_dur = self.segment_duration as f64;
-        let segment_count = (duration / seg_dur).ceil() as u32;
+        if seg_dur <= 0.0
+            || !duration.is_finite()
+            || duration <= 0.0
+            || duration > MAX_PLAYLIST_DURATION_SECS
+        {
+            return Err(TranscodeError::ProbeFailed);
+        }
+        let segment_count = ((duration / seg_dur).ceil() as u32)
+            .max(1)
+            .min((MAX_PLAYLIST_DURATION_SECS / seg_dur).ceil() as u32);
 
         let mut m3u8 = String::new();
         m3u8.push_str("#EXTM3U\n");

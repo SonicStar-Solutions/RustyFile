@@ -66,12 +66,29 @@ fn extract_ooxml(path: &Path, extension: &str) -> Option<String> {
             continue;
         }
 
-        let mut xml = String::new();
-        if entry.read_to_string(&mut xml).is_err() {
+        // Bound decompressed bytes read per entry so a small zip cannot
+        // inflate without limit in memory.
+        const MAX_XML_ENTRY_BYTES: u64 = 8 * 1024 * 1024;
+        let mut xml_bytes = Vec::new();
+        if entry
+            .by_ref()
+            .take(MAX_XML_ENTRY_BYTES + 1)
+            .read_to_end(&mut xml_bytes)
+            .is_err()
+        {
             continue;
         }
+        if xml_bytes.len() as u64 > MAX_XML_ENTRY_BYTES {
+            continue;
+        }
+        let xml = String::from_utf8_lossy(&xml_bytes);
 
-        text.push_str(&strip_xml(&xml));
+        let stripped = strip_xml(&xml);
+        let remaining = MAX_EXTRACTED_CHARS.saturating_sub(text.chars().count());
+        if remaining == 0 {
+            break;
+        }
+        text.extend(stripped.chars().take(remaining));
         text.push('\n');
 
         if text.chars().count() >= MAX_EXTRACTED_CHARS {

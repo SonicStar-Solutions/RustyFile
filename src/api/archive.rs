@@ -158,9 +158,17 @@ pub(crate) async fn stream_zip_response(
         format!("rustyfile-{}-items.zip", sources.len())
     };
 
+    let permit = state
+        .archive_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::Internal("Archive service unavailable".into()))?;
+
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(ZIP_STREAM_CHANNEL_DEPTH);
 
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let writer = ChannelWriter::new(tx.clone());
         if let Err(err) = archive::write_zip(writer, &sources) {
             tracing::warn!("ZIP download aborted: {err}");
@@ -170,9 +178,11 @@ pub(crate) async fn stream_zip_response(
         }
     });
 
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|chunk| (chunk, rx))
-    });
+    // A plain poll_fn stream is safe to poll after completion (some HTTP clients
+    // poll a body once more after it returns None); futures_util::stream::unfold
+    // panics in that case.
+    let mut rx = rx;
+    let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
 
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -304,6 +314,8 @@ pub(crate) async fn extract(
     };
 
     let dest = file_ops::safe_resolve(&state.canonical_root, &dest_rel)?;
+    let dest_rel =
+        file_ops::relative_path_string(dest.strip_prefix(&*state.canonical_root).unwrap_or(&dest));
 
     if let Ok(meta) = tokio::fs::metadata(&dest).await {
         if !meta.is_dir() {
@@ -313,12 +325,22 @@ pub(crate) async fn extract(
         }
     }
 
+    let permit = state
+        .archive_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::Internal("Archive service unavailable".into()))?;
     let report = {
         let archive_path = archive_path.clone();
         let dest = dest.clone();
-        tokio::task::spawn_blocking(move || archive::extract_archive(format, &archive_path, &dest))
-            .await
-            .map_err(|e| AppError::Internal(format!("extract task panicked: {e}")))??
+        let blocked = state.blocked_extensions.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            archive::extract_archive(format, &archive_path, &dest, &blocked)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("extract task panicked: {e}")))??
     };
 
     // The filesystem watcher also picks these up (search index + SSE), but
@@ -348,5 +370,9 @@ pub fn routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/download", post(download_post).get(download_get))
         .route("/extract", post(extract))
-        .route_layer(middleware::from_fn_with_state(state, require_auth))
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth))
+        .route_layer(middleware::from_fn_with_state(
+            state,
+            crate::api::middleware::rate_limit::api_rate_limit,
+        ))
 }
