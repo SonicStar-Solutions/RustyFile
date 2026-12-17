@@ -222,6 +222,16 @@ async fn login(
         ));
     }
 
+    if state
+        .password_limiter
+        .check_key(&format!("pw:{}", body.username.to_lowercase()))
+        .is_err()
+    {
+        return Err(AppError::TooManyRequests(
+            "Too many login attempts. Please try again later.".into(),
+        ));
+    }
+
     // Bound credential fields before any expensive verification.
     let max_password = state.config.max_password_length;
     if body.username.len() > 64
@@ -253,7 +263,7 @@ async fn login(
 
             if let Some(two_factor) = user_repo::get_2fa(&state.db, user.id).await? {
                 if two_factor.enabled {
-                    let account_key = format!("user:{}", user.id);
+                    let account_key = format!("otp-login:{}", user.id);
                     if state.account_limiter.check_key(&account_key).is_err() {
                         return Err(AppError::TooManyRequests(
                             "Too many verification attempts. Please try again later.".into(),
@@ -457,7 +467,7 @@ fn totp_for(secret: &str, account: &str) -> Result<TOTP, AppError> {
     TOTP::new(
         Algorithm::SHA1,
         6,
-        1,
+        0,
         30,
         bytes,
         Some(TOTP_ISSUER.to_string()),
@@ -466,18 +476,20 @@ fn totp_for(secret: &str, account: &str) -> Result<TOTP, AppError> {
     .map_err(|e| AppError::Internal(format!("TOTP setup error: {e}")))
 }
 
-/// Finds the time-step matching `code` within a one-step skew in each direction.
-fn matching_totp_step(secret: &str, account: &str, code: &str) -> Result<Option<i64>, AppError> {
+/// Finds the exact matching time-step within one step of `now_secs`. The TOTP
+/// is constructed with skew 0 so `check` tests only the supplied step.
+fn matching_totp_step_at(
+    secret: &str,
+    account: &str,
+    code: &str,
+    now_secs: u64,
+) -> Result<Option<i64>, AppError> {
     let code = code.trim();
     if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
         return Ok(None);
     }
     let totp = totp_for(secret, account)?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let current_step = (now / 30) as i64;
+    let current_step = (now_secs / 30) as i64;
     for step in [current_step - 1, current_step, current_step + 1] {
         if step < 0 {
             continue;
@@ -487,6 +499,34 @@ fn matching_totp_step(secret: &str, account: &str, code: &str) -> Result<Option<
         }
     }
     Ok(None)
+}
+
+/// Finds the time-step matching `code` within a one-step skew in each direction.
+fn matching_totp_step(secret: &str, account: &str, code: &str) -> Result<Option<i64>, AppError> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    matching_totp_step_at(secret, account, code, now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn totp_replay_records_the_true_step() {
+        let secret = Secret::generate_secret().to_encoded().to_string();
+        let account = "admin";
+        let totp = totp_for(&secret, account).unwrap();
+        let now = 1_700_000_000u64;
+        let step = (now / 30) as i64;
+        let code = totp.generate((step as u64) * 30);
+        assert_eq!(
+            matching_totp_step_at(&secret, account, &code, now).unwrap(),
+            Some(step)
+        );
+    }
 }
 
 /// Verifies a TOTP code and atomically consumes its time-step so the same
@@ -581,7 +621,7 @@ async fn change_password(
     if state.login_limiter.check_key(&client_ip).is_err()
         || state
             .account_limiter
-            .check_key(&format!("user:{}", user.id))
+            .check_key(&format!("pw-reauth:{}", user.id))
             .is_err()
     {
         return Err(AppError::TooManyRequests(
@@ -738,7 +778,7 @@ async fn enable_2fa(
         ));
     }
 
-    let account_key = format!("user:{}", user.id);
+    let account_key = format!("2fa-enable:{}", user.id);
     if state.account_limiter.check_key(&account_key).is_err() {
         return Err(AppError::TooManyRequests(
             "Too many verification attempts. Please try again later.".into(),
@@ -807,7 +847,7 @@ async fn disable_2fa(
 
     let client_ip =
         crate::api::extract_client_ip(&headers, Some(peer_addr), &state.config.trusted_proxies);
-    let account_key = format!("user:{}", user.id);
+    let account_key = format!("2fa-disable:{}", user.id);
     if state.login_limiter.check_key(&client_ip).is_err()
         || state.account_limiter.check_key(&account_key).is_err()
     {

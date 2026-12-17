@@ -64,29 +64,18 @@ pub(crate) fn extract_client_ip(
     );
 
     if should_trust_headers {
-        if let Some(forwarded) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            // Walk right-to-left: the rightmost address was added by the
-            // nearest trusted proxy; return the first untrusted hop.
-            for candidate in forwarded
-                .rsplit(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let Ok(ip) = candidate.parse::<IpAddr>() else {
-                    continue;
-                };
-                if !trusted.contains(&ip) {
-                    return ip.to_string();
-                }
-            }
-        }
-        if let Some(real_ip) = headers
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<IpAddr>().ok())
-        {
-            if !trusted.contains(&real_ip) {
-                return real_ip.to_string();
+        // Only the rightmost hop appended by the trusted proxy is trusted.
+        // Flatten every X-Forwarded-For header value, not just the first.
+        let mut hops: Vec<IpAddr> = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .filter_map(|s| s.trim().parse::<IpAddr>().ok())
+            .collect();
+        while let Some(ip) = hops.pop() {
+            if !trusted.contains(&ip) {
+                return ip.to_string();
             }
         }
     }
@@ -346,11 +335,23 @@ mod tests {
     }
 
     #[test]
-    fn x_real_ip_used_when_no_xff() {
+    fn x_real_ip_is_ignored_when_proxy_trusted() {
         let mut headers = HeaderMap::new();
         headers.insert("x-real-ip", HeaderValue::from_static("1.2.3.4"));
         let ip = extract_client_ip(&headers, peer("10.0.0.1:9999"), "10.0.0.1");
-        assert_eq!(ip, "1.2.3.4");
+        assert_eq!(ip, "10.0.0.1");
+    }
+
+    #[test]
+    fn all_forwarded_for_header_lines_are_parsed() {
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-for", HeaderValue::from_static("203.0.113.9"));
+        headers.append(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.7, 10.0.0.1"),
+        );
+        let ip = extract_client_ip(&headers, peer("10.0.0.1:9999"), "10.0.0.1");
+        assert_eq!(ip, "198.51.100.7");
     }
 
     #[test]

@@ -83,6 +83,8 @@ impl TestApp {
 
         let login_limiter =
             rustyfile::state::new_rate_limiter(std::num::NonZeroU32::new(100).unwrap(), 60);
+        let password_limiter =
+            rustyfile::state::new_rate_limiter(std::num::NonZeroU32::new(100).unwrap(), 60);
         let account_limiter =
             rustyfile::state::new_rate_limiter(std::num::NonZeroU32::new(100).unwrap(), 60);
 
@@ -142,6 +144,7 @@ impl TestApp {
             media_secret_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             canonical_root,
             login_limiter,
+            password_limiter,
             account_limiter,
             dummy_hash,
             dir_cache,

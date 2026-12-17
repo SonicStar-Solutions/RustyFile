@@ -79,6 +79,8 @@ pub struct AppState {
     pub media_secret_epoch: Arc<AtomicU64>,
     pub canonical_root: Arc<PathBuf>,
     pub login_limiter: Arc<IpRateLimiter>,
+    /// Per-account failed password attempts (independent of the 2FA bucket).
+    pub password_limiter: Arc<IpRateLimiter>,
     /// Per-account limiter for TOTP / recovery-code / re-auth attempts.
     pub account_limiter: Arc<IpRateLimiter>,
     /// Timing-attack-safe login failures.

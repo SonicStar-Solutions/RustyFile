@@ -116,6 +116,10 @@ async fn main() -> anyhow::Result<()> {
         std::num::NonZeroU32::new(LOGIN_LIMITER_BURST).unwrap(),
         LOGIN_LIMITER_WINDOW_SECS,
     );
+    let password_limiter = rustyfile::state::new_rate_limiter(
+        std::num::NonZeroU32::new(LOGIN_LIMITER_BURST).unwrap(),
+        LOGIN_LIMITER_WINDOW_SECS,
+    );
     let account_limiter = rustyfile::state::new_rate_limiter(
         std::num::NonZeroU32::new(ACCOUNT_LIMITER_BURST).unwrap(),
         ACCOUNT_LIMITER_WINDOW_SECS,
@@ -198,6 +202,7 @@ async fn main() -> anyhow::Result<()> {
         media_secret_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         canonical_root,
         login_limiter,
+        password_limiter,
         account_limiter,
         dummy_hash,
         dir_cache,
