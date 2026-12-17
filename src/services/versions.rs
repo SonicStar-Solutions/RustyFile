@@ -82,6 +82,7 @@ pub async fn restore(
     data_dir: &str,
     canonical_root: &Path,
     id: i64,
+    blocked_extensions: &std::collections::HashSet<String>,
 ) -> Result<String, AppError> {
     let entry = version_repo::find(pool, id)
         .await?
@@ -93,6 +94,9 @@ pub async fn restore(
     }
 
     let target = crate::services::file_ops::safe_resolve(canonical_root, &entry.path)?;
+    if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
+        crate::services::file_ops::check_blocked_extension(name, blocked_extensions)?;
+    }
     let canonical_rel = target
         .strip_prefix(canonical_root)
         .map(crate::services::file_ops::relative_path_string)

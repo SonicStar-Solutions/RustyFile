@@ -191,3 +191,30 @@ async fn expired_trash_is_purged() {
         .unwrap()
         .is_empty());
 }
+
+#[tokio::test]
+async fn restore_reapplies_blocked_extension_policy() {
+    let app = TestApp::spawn().await;
+    let token = app.create_admin().await;
+    app.write_file("blocked.txt", b"payload");
+    let id = trash_file(&app, &token, "blocked.txt").await;
+    let conn = app.db.get().await.unwrap();
+    conn.interact(move |c| {
+        c.execute(
+            "UPDATE trash SET original_path = 'evil.php' WHERE id = ?1",
+            rusqlite::params![id],
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let resp = app
+        .client
+        .post(app.url(&format!("/api/trash/{id}/restore")))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert!(!app.root_dir.path().join("evil.php").exists());
+}

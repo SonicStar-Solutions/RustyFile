@@ -133,3 +133,58 @@ async fn missing_version_is_404() {
         .expect("Failed to send request");
     assert_eq!(resp.status(), 404);
 }
+
+#[tokio::test]
+async fn version_download_sets_restrictive_csp_and_nosniff() {
+    let app = TestApp::spawn().await;
+    let token = app.create_admin().await;
+    save(&app, &token, "x.html", "<html>1</html>").await;
+    save(&app, &token, "x.html", "<html>2</html>").await;
+    let versions = list_versions(&app, &token, "x.html").await;
+    let id = versions[0]["id"].as_i64().unwrap();
+    let resp = app
+        .client
+        .get(app.url(&format!("/api/versions/{id}/download")))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("content-security-policy").unwrap().to_str().unwrap(),
+        "script-src 'none';"
+    );
+    assert_eq!(
+        resp.headers().get("x-content-type-options").unwrap().to_str().unwrap(),
+        "nosniff"
+    );
+}
+
+#[tokio::test]
+async fn restore_rejects_currently_blocked_extension() {
+    let app = TestApp::spawn().await;
+    let token = app.create_admin().await;
+    save(&app, &token, "v.txt", "one").await;
+    save(&app, &token, "v.txt", "two").await;
+    let versions = list_versions(&app, &token, "v.txt").await;
+    let id = versions[0]["id"].as_i64().unwrap();
+    let conn = app.db.get().await.unwrap();
+    conn.interact(move |c| {
+        c.execute(
+            "UPDATE file_versions SET path = 'evil.php' WHERE id = ?1",
+            rusqlite::params![id],
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let resp = app
+        .client
+        .post(app.url(&format!("/api/versions/{id}/restore")))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert!(!app.root_dir.path().join("evil.php").exists());
+}

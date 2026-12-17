@@ -300,10 +300,19 @@ pub(crate) async fn read_text_content(file_path: &Path) -> Result<String, AppErr
         .map_err(|_| AppError::BadRequest("File appears to be binary, not text".into()))
 }
 
-pub(crate) async fn write_file(file_path: &Path, content: &[u8]) -> Result<(), AppError> {
+pub(crate) async fn write_file(
+    canonical_root: &Path,
+    file_path: &Path,
+    content: &[u8],
+) -> Result<(), AppError> {
     let parent = file_path
         .parent()
         .ok_or_else(|| AppError::BadRequest("Invalid file path".into()))?;
+    if !parent.starts_with(canonical_root) {
+        return Err(AppError::Forbidden(
+            "Refusing to write outside root".into(),
+        ));
+    }
 
     tokio::fs::create_dir_all(parent)
         .await
@@ -548,6 +557,16 @@ mod tests {
         assert!(check_blocked_extension("shell.PHP", &blocked).is_err());
         assert!(check_blocked_extension("a.php ", &blocked).is_err());
         assert!(check_blocked_extension("notes.txt", &blocked).is_ok());
+    }
+
+    #[tokio::test]
+    async fn write_file_rejects_parent_outside_root() {
+        let (_dir, root) = temp_root();
+        let target = root.join("file.txt");
+        // Passing the root itself as a file path makes its parent escape root.
+        let err = write_file(&root, &root, b"payload").await.unwrap_err();
+        assert!(matches!(err, AppError::Forbidden(_)));
+        assert!(!target.exists());
     }
 
     #[cfg(unix)]

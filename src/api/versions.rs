@@ -103,6 +103,8 @@ pub(crate) async fn download_version(
             crate::api::download::content_disposition(&filename, false),
         )
         .header(header::CACHE_CONTROL, "no-store")
+        .header("Content-Security-Policy", "script-src 'none';")
+        .header("X-Content-Type-Options", "nosniff")
         .body(Body::from_stream(ReaderStream::new(file)))?)
 }
 
@@ -122,8 +124,14 @@ pub(crate) async fn restore_version(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<RestoreVersionResponse>, AppError> {
-    let path =
-        versions::restore(&state.db, &state.config.data_dir, &state.canonical_root, id).await?;
+    let path = versions::restore(
+        &state.db,
+        &state.config.data_dir,
+        &state.canonical_root,
+        id,
+        &state.blocked_extensions,
+    )
+    .await?;
 
     if let Ok(resolved) = file_ops::safe_resolve(&state.canonical_root, &path) {
         if let Some(parent) = resolved.parent() {

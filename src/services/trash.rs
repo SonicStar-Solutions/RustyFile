@@ -2,6 +2,7 @@
 //! them, and purges expired entries. Keeps the payload on disk and the
 //! metadata in the `trash` table.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -80,6 +81,7 @@ pub async fn restore(
     canonical_root: &Path,
     id: i64,
     rename: bool,
+    blocked_extensions: &HashSet<String>,
 ) -> Result<String, AppError> {
     let entry = trash_repo::find(pool, id)
         .await?
@@ -104,6 +106,13 @@ pub async fn restore(
     } else {
         original
     };
+
+    if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
+        file_ops::check_blocked_extension(name, blocked_extensions)?;
+    }
+    if entry.is_dir {
+        ensure_tree_not_blocked(&source, blocked_extensions)?;
+    }
 
     if let Some(parent) = target.parent() {
         tokio::fs::create_dir_all(parent)
@@ -273,6 +282,31 @@ fn copy_recursively_depth(source: &Path, destination: &Path, depth: usize) -> st
         }
     } else {
         std::fs::copy(source, destination)?;
+    }
+    Ok(())
+}
+
+fn ensure_tree_not_blocked(root: &Path, blocked: &HashSet<String>) -> Result<(), AppError> {
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 64 {
+            return Err(AppError::BadRequest(
+                "Directory too deep to restore".into(),
+            ));
+        }
+        for entry in std::fs::read_dir(&dir).map_err(AppError::Io)? {
+            let entry = entry.map_err(AppError::Io)?;
+            let meta = entry.file_type().map_err(AppError::Io)?;
+            if meta.is_symlink() {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str() {
+                file_ops::check_blocked_extension(name, blocked)?;
+            }
+            if meta.is_dir() {
+                stack.push((entry.path(), depth + 1));
+            }
+        }
     }
     Ok(())
 }

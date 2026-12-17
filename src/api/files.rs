@@ -357,6 +357,11 @@ pub(crate) async fn save_file(
 ) -> Result<(StatusCode, HeaderMap, Json<MutationResponse>), AppError> {
     require_fresh_principal(&state, &principal).await?;
     let resolved = file_ops::safe_resolve(&state.canonical_root, &user_path)?;
+    if resolved == *state.canonical_root {
+        return Err(AppError::Forbidden(
+            "Cannot write to the root directory".into(),
+        ));
+    }
     let rel_path = rel_path_of(&state.canonical_root, &resolved);
 
     let existing_metadata = tokio::fs::metadata(&resolved).await.ok();
@@ -381,7 +386,7 @@ pub(crate) async fn save_file(
         tracing::warn!(path = %rel_path, "Failed to snapshot file version: {e}");
     }
 
-    file_ops::write_file(&resolved, &body).await?;
+    file_ops::write_file(&state.canonical_root, &resolved, &body).await?;
 
     if let Some(parent) = resolved.parent() {
         let key = parent.to_string_lossy().into_owned();
