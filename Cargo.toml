@@ -64,7 +64,8 @@ tokio-test = "0.4"
 opt-level = "s"
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+# unwind lets the thumbnail worker catch decoder panics instead of aborting.
+panic = "unwind"
 strip = "symbols"
 
 [lints.clippy]

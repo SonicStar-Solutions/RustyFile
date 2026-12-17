@@ -14,8 +14,17 @@ use crate::state::AppState;
 
 /// Segments are immutable for a given source, so clients may cache for a day.
 /// Only signed-URL responses may be stored by shared caches.
-const SEGMENT_CACHE_CONTROL_PUBLIC: &str = "public, max-age=86400, immutable";
 const SEGMENT_CACHE_CONTROL_PRIVATE: &str = "private, max-age=86400, immutable";
+
+fn segment_cache_control(auth: MediaAuth, exp: Option<u64>, now: u64) -> String {
+    match auth {
+        MediaAuth::SignedUrl => {
+            let max_age = exp.unwrap_or(now).saturating_sub(now).min(86_400);
+            format!("public, max-age={max_age}, immutable")
+        }
+        MediaAuth::Session => SEGMENT_CACHE_CONTROL_PRIVATE.to_string(),
+    }
+}
 
 /// Drops cached HLS sources and their segment directories for a removed or
 /// renamed path (exact match, or descendants when `recursive` is set).
@@ -163,6 +172,7 @@ pub(crate) async fn segment(
         _ => None,
     };
     let auth = authorize_media_request(&state, &headers, signed.as_ref()).await?;
+    let signed_exp = signed.as_ref().map(|s| s.exp);
 
     let index_str = index_raw.strip_suffix(".ts").unwrap_or(&index_raw);
 
@@ -224,11 +234,8 @@ pub(crate) async fn segment(
     let meta = file.metadata().await.map_err(AppError::Io)?;
     let stream = ReaderStream::new(file);
     let body = Body::from_stream(stream);
-    let cache_control = if auth == MediaAuth::SignedUrl {
-        SEGMENT_CACHE_CONTROL_PUBLIC
-    } else {
-        SEGMENT_CACHE_CONTROL_PRIVATE
-    };
+    let cache_control =
+        segment_cache_control(auth, signed_exp, crate::services::media_sign::now_unix());
 
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -236,6 +243,23 @@ pub(crate) async fn segment(
         .header(header::CONTENT_LENGTH, meta.len())
         .header(header::CACHE_CONTROL, cache_control)
         .body(body)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_cache_control_is_bounded_by_expiry() {
+        assert_eq!(
+            segment_cache_control(MediaAuth::SignedUrl, Some(1_060), 1_000),
+            "public, max-age=60, immutable"
+        );
+        assert_eq!(
+            segment_cache_control(MediaAuth::SignedUrl, Some(900), 1_000),
+            "public, max-age=0, immutable"
+        );
+    }
 }
 
 pub fn routes() -> Router<AppState> {
