@@ -12,15 +12,25 @@ use crate::state::AppState;
 /// How the current request authenticated.
 #[derive(Debug, Clone)]
 pub(crate) enum Principal {
-    /// Short-lived session JWT (web UI); carries the session family id.
-    Jwt { sid: String },
+    /// Short-lived session JWT (web UI); carries the session family/key ids.
+    Jwt {
+        sid: String,
+        jti: String,
+        media_epoch: u64,
+    },
     /// Personal API token (mobile clients); carries the token row id.
-    ApiToken { id: i64 },
+    ApiToken { id: i64, media_epoch: u64 },
 }
 
 impl Principal {
     pub(crate) fn is_jwt(&self) -> bool {
         matches!(self, Self::Jwt { .. })
+    }
+
+    pub(crate) fn media_epoch(&self) -> u64 {
+        match self {
+            Self::Jwt { media_epoch, .. } | Self::ApiToken { media_epoch, .. } => *media_epoch,
+        }
     }
 }
 
@@ -44,6 +54,7 @@ pub(crate) async fn authenticate_headers(
     headers: &HeaderMap,
 ) -> Result<(user_repo::User, Principal), AppError> {
     let token = extract_token(headers)?;
+    let media_epoch = state.media_secret_epoch();
 
     // API tokens are opaque random strings; session tokens are JWTs. The
     // prefix tells them apart without attempting both validations.
@@ -60,11 +71,24 @@ pub(crate) async fn authenticate_headers(
             .await?
             .ok_or_else(|| AppError::Unauthorized("User not found".into()))?;
 
-        (user, Principal::ApiToken { id: api_token.id })
+        (
+            user,
+            Principal::ApiToken {
+                id: api_token.id,
+                media_epoch,
+            },
+        )
     } else {
         let (claims, user) = crate::api::auth::validate_session_token(state, &token).await?;
 
-        (user, Principal::Jwt { sid: claims.sid })
+        (
+            user,
+            Principal::Jwt {
+                sid: claims.sid,
+                jti: claims.jti,
+                media_epoch,
+            },
+        )
     };
 
     Ok((user, principal))
@@ -75,13 +99,29 @@ pub(crate) async fn authenticate_headers(
 pub(crate) async fn principal_is_active(state: &AppState, principal: &Principal) -> bool {
     let now = chrono::Utc::now().timestamp();
     match principal {
-        Principal::Jwt { sid } => session_repo::is_active(&state.db, sid, now)
+        Principal::Jwt { sid, jti, .. } => session_repo::is_current(&state.db, sid, jti, now)
             .await
             .unwrap_or(false),
-        Principal::ApiToken { id } => token_repo::is_active_by_id(&state.db, *id, now)
+        Principal::ApiToken { id, .. } => token_repo::is_active_by_id(&state.db, *id, now)
             .await
             .unwrap_or(false),
     }
+}
+
+/// Revalidates after body extraction / before mutation and rejects credentials
+/// whose revocation also rotated the media-signing generation.
+pub(crate) async fn require_fresh_principal(
+    state: &AppState,
+    principal: &Principal,
+) -> Result<(), AppError> {
+    if principal.media_epoch() != state.media_secret_epoch()
+        || !principal_is_active(state, principal).await
+    {
+        return Err(AppError::Unauthorized(
+            "Credential expired or revoked".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Authorizes read-only media GETs with either a valid signed URL or normal

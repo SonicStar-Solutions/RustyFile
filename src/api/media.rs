@@ -3,7 +3,9 @@ use axum::routing::get;
 use axum::{middleware, Json, Router};
 use serde::{Deserialize, Serialize};
 
-use crate::api::middleware::auth::require_auth;
+use crate::api::middleware::auth::{
+    require_auth, require_fresh_principal, Principal,
+};
 use crate::db::user_repo;
 use crate::error::AppError;
 use crate::services::media_sign::{
@@ -46,6 +48,7 @@ pub(crate) async fn sign_media(
     State(state): State<AppState>,
     Query(query): Query<SignMediaQuery>,
     Extension(_user): Extension<user_repo::User>,
+    Extension(principal): Extension<Principal>,
 ) -> Result<Json<SignMediaResponse>, AppError> {
     let path = normalize_media_path(&query.path);
     if path.is_empty() {
@@ -55,6 +58,7 @@ pub(crate) async fn sign_media(
     let now = now_unix();
     let ttl = clamp_ttl(query.ttl_secs);
     let secret = state.media_secret_bytes();
+    require_fresh_principal(&state, &principal).await?;
     let (expires_at, sig) = sign_media_path(&secret, path, now, ttl);
 
     Ok(Json(SignMediaResponse {

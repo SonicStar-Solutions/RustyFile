@@ -301,6 +301,7 @@ pub(crate) async fn query_offset(
 pub(crate) async fn append_chunk(
     State(state): State<AppState>,
     Path(upload_id): Path<String>,
+    axum::Extension(principal): axum::Extension<crate::api::middleware::auth::Principal>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, AppError> {
@@ -365,6 +366,8 @@ pub(crate) async fn append_chunk(
             }
             other => other,
         })?;
+
+    crate::api::middleware::auth::require_fresh_principal(&state, &principal).await?;
 
     if client_offset != received_bytes {
         return Err(AppError::UploadConflict);
@@ -464,6 +467,7 @@ pub(crate) async fn append_chunk(
     }
 
     if is_complete {
+        crate::api::middleware::auth::require_fresh_principal(&state, &principal).await?;
         UPLOAD_LOCKS.remove(&upload_id);
 
         let dest_dir = if destination.is_empty() {

@@ -139,6 +139,7 @@ impl TestApp {
             media_secret: Arc::new(std::sync::RwLock::new(Arc::from(
                 media_secret.into_boxed_slice(),
             ))),
+            media_secret_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             canonical_root,
             login_limiter,
             account_limiter,

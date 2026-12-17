@@ -75,6 +75,74 @@ async fn refresh_rotates_the_session_key() {
 }
 
 #[tokio::test]
+async fn stale_rotated_jwt_cannot_logout_current_session() {
+    let app = TestApp::spawn().await;
+    let old = app.create_admin().await;
+
+    let resp = app
+        .client
+        .post(app.url("/api/auth/refresh"))
+        .bearer_auth(&old)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let new = token_from_cookie(&resp);
+
+    let logout = app
+        .client
+        .post(app.url("/api/auth/logout"))
+        .bearer_auth(&old)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), 200);
+
+    let still = app
+        .client
+        .get(app.url("/api/fs"))
+        .bearer_auth(&new)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(still.status(), 200);
+}
+
+#[tokio::test]
+async fn reusing_rotated_jwt_revokes_session_family() {
+    let app = TestApp::spawn().await;
+    let old = app.create_admin().await;
+
+    let rotated = app
+        .client
+        .post(app.url("/api/auth/refresh"))
+        .bearer_auth(&old)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rotated.status(), 200);
+    let new = token_from_cookie(&rotated);
+
+    let replay = app
+        .client
+        .post(app.url("/api/auth/refresh"))
+        .bearer_auth(&old)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), 401);
+
+    let after = app
+        .client
+        .get(app.url("/api/fs"))
+        .bearer_auth(&new)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after.status(), 401);
+}
+
+#[tokio::test]
 async fn password_change_revokes_sessions_and_api_tokens() {
     let app = TestApp::spawn().await;
     let jwt = app.create_admin().await;

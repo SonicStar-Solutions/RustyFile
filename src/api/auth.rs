@@ -9,7 +9,7 @@ use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation}
 use serde::{Deserialize, Serialize};
 use totp_rs::{Algorithm, Secret, TOTP};
 
-use crate::api::middleware::auth::{require_auth, Principal};
+use crate::api::middleware::auth::{require_auth, require_fresh_principal, Principal};
 use crate::db::{session_repo, user_repo};
 use crate::error::AppError;
 use crate::state::AppState;
@@ -326,14 +326,21 @@ async fn logout(
                 validate_token(&token, &state.jwt_secret, state.config.jwt_expiry_hours)
             {
                 let now = chrono::Utc::now().timestamp();
-                match session_repo::revoke(&state.db, &claims.sid, claims.sub, now).await {
-                    Ok(true) => {
-                        if let Err(e) = crate::state::rotate_media_secret(&state).await {
-                            tracing::warn!("Failed to rotate media secret on logout: {e}");
+                // Only the currently active key may revoke the session family;
+                // an already-rotated jti must not log the owner out.
+                if session_repo::is_current(&state.db, &claims.sid, &claims.jti, now)
+                    .await
+                    .unwrap_or(false)
+                {
+                    match session_repo::revoke(&state.db, &claims.sid, claims.sub, now).await {
+                        Ok(true) => {
+                            if let Err(e) = crate::state::rotate_media_secret(&state).await {
+                                tracing::warn!("Failed to rotate media secret on logout: {e}");
+                            }
                         }
+                        Ok(false) => {}
+                        Err(e) => tracing::warn!("Failed to revoke session on logout: {e}"),
                     }
-                    Ok(false) => {}
-                    Err(e) => tracing::warn!("Failed to revoke session on logout: {e}"),
                 }
             }
         }
@@ -367,9 +374,28 @@ async fn refresh(
     headers: HeaderMap,
 ) -> Result<impl axum::response::IntoResponse, AppError> {
     let token = extract_token(&headers)?;
-    let (claims, user) = validate_session_token(&state, &token).await?;
-
+    let claims = validate_token(&token, &state.jwt_secret, state.config.jwt_expiry_hours)?;
     let now = chrono::Utc::now().timestamp();
+
+    if !session_repo::is_current(&state.db, &claims.sid, &claims.jti, now).await? {
+        // Presenting a stale rotated key for an existing session family is
+        // rotation reuse: revoke the family so a thief's descendant key dies.
+        if session_repo::revoke(&state.db, &claims.sid, claims.sub, now)
+            .await
+            .unwrap_or(false)
+        {
+            if let Err(e) = crate::state::rotate_media_secret(&state).await {
+                tracing::warn!("Failed to rotate media secret on refresh reuse: {e}");
+            }
+        }
+        return Err(AppError::Unauthorized(
+            "Session already rotated or revoked".into(),
+        ));
+    }
+
+    let user = user_repo::find_by_id(&state.db, claims.sub)
+        .await?
+        .ok_or_else(|| AppError::Unauthorized("User not found".into()))?;
     let new_jti = uuid::Uuid::new_v4().to_string();
     let new_expires_at = now + (state.config.jwt_expiry_hours as i64) * 3600;
     if !session_repo::rotate(
@@ -548,6 +574,7 @@ async fn change_password(
     Json(body): Json<ChangePasswordRequest>,
 ) -> Result<StatusCode, AppError> {
     require_jwt(&principal)?;
+    require_fresh_principal(&state, &principal).await?;
 
     let client_ip =
         crate::api::extract_client_ip(&headers, Some(peer_addr), &state.config.trusted_proxies);
@@ -691,6 +718,7 @@ async fn enable_2fa(
     Json(body): Json<EnableTwoFactorRequest>,
 ) -> Result<Json<EnableTwoFactorResponse>, AppError> {
     require_jwt(&principal)?;
+    require_fresh_principal(&state, &principal).await?;
 
     let client_ip =
         crate::api::extract_client_ip(&headers, Some(peer_addr), &state.config.trusted_proxies);
@@ -775,6 +803,7 @@ async fn disable_2fa(
     Json(body): Json<DisableTwoFactorRequest>,
 ) -> Result<StatusCode, AppError> {
     require_jwt(&principal)?;
+    require_fresh_principal(&state, &principal).await?;
 
     let client_ip =
         crate::api::extract_client_ip(&headers, Some(peer_addr), &state.config.trusted_proxies);

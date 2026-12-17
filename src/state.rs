@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -74,6 +74,9 @@ pub struct AppState {
     pub jwt_secret: Arc<[u8]>,
     /// Media URL signing key, rotated whenever credentials are revoked.
     pub media_secret: Arc<RwLock<Arc<[u8]>>>,
+    /// Monotonic generation of `media_secret`, used to reject in-flight
+    /// requests whose credential was revoked while they were parsing a body.
+    pub media_secret_epoch: Arc<AtomicU64>,
     pub canonical_root: Arc<PathBuf>,
     pub login_limiter: Arc<IpRateLimiter>,
     /// Per-account limiter for TOTP / recovery-code / re-auth attempts.
@@ -101,6 +104,10 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+
+    pub fn media_secret_epoch(&self) -> u64 {
+        self.media_secret_epoch.load(Ordering::Acquire)
+    }
 }
 
 /// Rotates the media URL signing key in persistent storage and in memory,
@@ -112,6 +119,7 @@ pub async fn rotate_media_secret(state: &AppState) -> Result<(), crate::error::A
         .write()
         .unwrap_or_else(|e| e.into_inner());
     *guard = Arc::from(secret.into_boxed_slice());
+    state.media_secret_epoch.fetch_add(1, Ordering::Release);
     Ok(())
 }
 

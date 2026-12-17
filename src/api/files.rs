@@ -5,7 +5,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
-use crate::api::middleware::auth::require_auth;
+use crate::api::middleware::auth::{require_auth, require_fresh_principal, Principal};
 use crate::db::user_repo;
 use crate::error::AppError;
 use crate::services::change_log::{self, ChangeKind};
@@ -351,9 +351,11 @@ pub(crate) async fn save_file(
     State(state): State<AppState>,
     Path(user_path): Path<String>,
     Extension(_user): Extension<user_repo::User>,
+    Extension(principal): Extension<Principal>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<(StatusCode, HeaderMap, Json<MutationResponse>), AppError> {
+    require_fresh_principal(&state, &principal).await?;
     let resolved = file_ops::safe_resolve(&state.canonical_root, &user_path)?;
     let rel_path = rel_path_of(&state.canonical_root, &resolved);
 
@@ -429,8 +431,10 @@ pub(crate) async fn create(
     State(state): State<AppState>,
     Path(user_path): Path<String>,
     Extension(_user): Extension<user_repo::User>,
+    Extension(principal): Extension<Principal>,
     Json(body): Json<CreateBody>,
 ) -> Result<(StatusCode, Json<MutationResponse>), AppError> {
+    require_fresh_principal(&state, &principal).await?;
     match body.kind {
         CreateKind::Directory => {}
         CreateKind::Unknown => {
@@ -536,8 +540,10 @@ pub(crate) async fn remove(
     Path(user_path): Path<String>,
     Query(query): Query<DeleteQuery>,
     Extension(_user): Extension<user_repo::User>,
+    Extension(principal): Extension<Principal>,
     headers: HeaderMap,
 ) -> Result<Json<MutationResponse>, AppError> {
+    require_fresh_principal(&state, &principal).await?;
     let resolved = file_ops::safe_resolve(&state.canonical_root, &user_path)?;
     if resolved == *state.canonical_root {
         return Err(AppError::Forbidden(
@@ -611,9 +617,11 @@ pub(crate) async fn rename_item(
     State(state): State<AppState>,
     Path(user_path): Path<String>,
     Extension(_user): Extension<user_repo::User>,
+    Extension(principal): Extension<Principal>,
     headers: HeaderMap,
     Json(body): Json<RenameBody>,
 ) -> Result<Json<MutationResponse>, AppError> {
+    require_fresh_principal(&state, &principal).await?;
     let from = file_ops::safe_resolve(&state.canonical_root, &user_path)?;
     let to = file_ops::safe_resolve(&state.canonical_root, &body.destination)?;
     if to == *state.canonical_root || from == *state.canonical_root {

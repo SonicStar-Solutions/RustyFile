@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::api::download::content_disposition;
-use crate::api::middleware::auth::require_auth;
+use crate::api::middleware::auth::{require_auth, require_fresh_principal, Principal};
 use crate::db::user_repo;
 use crate::error::AppError;
 use crate::services::archive::{self, dedupe_entry_name, ArchiveFormat, ZipSource};
@@ -214,6 +214,7 @@ pub(crate) async fn stream_zip_response(
 pub(crate) async fn download_post(
     State(state): State<AppState>,
     Extension(_user): Extension<user_repo::User>,
+    Extension(principal): Extension<Principal>,
     request: Request<Body>,
 ) -> Result<Response<Body>, AppError> {
     let is_json = request
@@ -236,6 +237,7 @@ pub(crate) async fn download_post(
             .map_err(|_| AppError::BadRequest("paths must be a JSON string array".into()))?
     };
 
+    require_fresh_principal(&state, &principal).await?;
     stream_zip_response(&state, paths).await
 }
 
@@ -281,8 +283,10 @@ pub(crate) async fn download_get(
 pub(crate) async fn extract(
     State(state): State<AppState>,
     Extension(_user): Extension<user_repo::User>,
+    Extension(principal): Extension<Principal>,
     Json(body): Json<ExtractBody>,
 ) -> Result<Json<ExtractResponse>, AppError> {
+    require_fresh_principal(&state, &principal).await?;
     let archive_path = file_ops::safe_resolve(&state.canonical_root, &body.path)?;
 
     let metadata = tokio::fs::metadata(&archive_path)

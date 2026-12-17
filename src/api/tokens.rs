@@ -13,7 +13,7 @@ use base64::Engine;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
-use crate::api::middleware::auth::{require_auth, Principal};
+use crate::api::middleware::auth::{require_auth, require_fresh_principal, Principal};
 use crate::db::{token_repo, user_repo};
 use crate::error::AppError;
 use crate::state::AppState;
@@ -129,6 +129,15 @@ async fn create_token(
             "API token creation requires a web session".into(),
         ));
     }
+    require_fresh_principal(&state, &principal).await?;
+    let (sid, jti) = match &principal {
+        Principal::Jwt { sid, jti, .. } => (sid.clone(), jti.clone()),
+        Principal::ApiToken { .. } => {
+            return Err(AppError::Forbidden(
+                "API token creation requires a web session".into(),
+            ))
+        }
+    };
 
     let name = body.name.trim();
     if name.is_empty() {
@@ -158,7 +167,18 @@ async fn create_token(
     let hash = token_repo::hash_token(&token);
     let prefix: String = token.chars().take(DISPLAY_PREFIX_LEN).collect();
 
-    let row = token_repo::create(&state.db, user.id, name, &prefix, &hash, expires_at).await?;
+    let row = token_repo::create_for_jwt_session(
+        &state.db,
+        user.id,
+        name,
+        &prefix,
+        &hash,
+        expires_at,
+        &sid,
+        &jti,
+    )
+    .await?
+    .ok_or_else(|| AppError::Unauthorized("Session expired or revoked".into()))?;
 
     tracing::info!(token_id = row.id, name = %row.name, "API token created");
 
