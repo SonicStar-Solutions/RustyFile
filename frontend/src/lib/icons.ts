@@ -59,7 +59,7 @@ export function getFileIcon(entry: {
   }
 
   const ext = entry.extension?.toLowerCase()
-  if (ext && ext in EXT_MAP) return EXT_MAP[ext]
+  if (ext && Object.hasOwn(EXT_MAP, ext)) return EXT_MAP[ext]
 
   return Page
 }
