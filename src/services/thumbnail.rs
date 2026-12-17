@@ -90,11 +90,49 @@ impl ThumbnailGenerator for ThumbWorker {
         let source = source.to_path_buf();
         let out_path = cached_path.clone();
 
-        tokio::task::spawn_blocking(move || generate_image_thumbnail(&source, &out_path, max_dim))
-            .await
-            .map_err(|_| ThumbnailError::GenerationFailed)??;
+        tokio::task::spawn_blocking(move || -> Result<(), ThumbnailError> {
+            validate_png_palette(&source)?;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                generate_image_thumbnail(&source, &out_path, max_dim)
+            }));
+            match result {
+                Ok(r) => r,
+                Err(_) => Err(ThumbnailError::GenerationFailed),
+            }
+        })
+        .await
+        .map_err(|_| ThumbnailError::GenerationFailed)??;
 
         Ok(cached_path)
+    }
+}
+
+/// Rejects PNG palettes whose PLTE length is not a multiple of three before
+/// the image decoder expands them.
+fn validate_png_palette(source: &Path) -> Result<(), ThumbnailError> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(source).map_err(|_| ThumbnailError::GenerationFailed)?;
+    let mut sig = [0u8; 8];
+    file.read_exact(&mut sig)
+        .map_err(|_| ThumbnailError::GenerationFailed)?;
+    if sig != [137, 80, 78, 71, 13, 10, 26, 10] {
+        return Ok(());
+    }
+    loop {
+        let mut hdr = [0u8; 8];
+        if file.read_exact(&mut hdr).is_err() {
+            return Ok(());
+        }
+        let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let ctype = &hdr[4..8];
+        if ctype == b"PLTE" && len % 3 != 0 {
+            return Err(ThumbnailError::GenerationFailed);
+        }
+        if ctype == b"IEND" {
+            return Ok(());
+        }
+        file.seek(SeekFrom::Current(i64::from(len) + 4))
+            .map_err(|_| ThumbnailError::GenerationFailed)?;
     }
 }
 
@@ -126,12 +164,32 @@ fn generate_image_thumbnail(
 
     let parent = output.parent().ok_or(ThumbnailError::GenerationFailed)?;
     std::fs::create_dir_all(parent).ok();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
 
     // Write to a temp file, then rename: concurrent readers never see a
     // truncated thumbnail.
     let tmp_name = format!(".rustyfile_tmp_{}", uuid::Uuid::new_v4().as_hyphenated());
     let tmp_path = parent.join(tmp_name);
-    std::fs::write(&tmp_path, buf.into_inner()).map_err(|_| ThumbnailError::GenerationFailed)?;
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|_| ThumbnailError::GenerationFailed)?;
+        file.write_all(&buf.into_inner())
+            .map_err(|_| ThumbnailError::GenerationFailed)?;
+        file.sync_all().ok();
+    }
     if std::fs::rename(&tmp_path, output).is_err() {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(ThumbnailError::GenerationFailed);
@@ -201,4 +259,25 @@ pub enum ThumbnailError {
     GenerationFailed,
     #[error("Thumbnail service unavailable")]
     Unavailable,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_png_palette_rejects_malformed_plte() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.png");
+        let mut bytes = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        bytes.extend_from_slice(&4u32.to_be_bytes());
+        bytes.extend_from_slice(b"PLTE");
+        bytes.extend_from_slice(&[0, 0, 0, 0]);
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        assert!(matches!(
+            validate_png_palette(&path),
+            Err(ThumbnailError::GenerationFailed)
+        ));
+    }
 }

@@ -82,6 +82,53 @@ pub async fn create(
     .await
 }
 
+/// Creates a token only while the JWT session key is still current, so a
+/// concurrent logout/password change cannot be raced by a delayed request body.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_for_jwt_session(
+    pool: &Pool,
+    user_id: i64,
+    name: &str,
+    token_prefix: &str,
+    token_hash: &str,
+    expires_at: Option<i64>,
+    sid: &str,
+    jti: &str,
+) -> Result<Option<ApiToken>, AppError> {
+    let name = name.to_string();
+    let token_prefix = token_prefix.to_string();
+    let token_hash = token_hash.to_string();
+    let sid = sid.to_string();
+    let jti = jti.to_string();
+    let now = chrono::Utc::now().timestamp();
+    db::interact(pool, move |conn| {
+        let tx = conn.transaction()?;
+        let session_ok: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM sessions \
+             WHERE id = ?1 AND jti = ?2 AND revoked_at IS NULL AND expires_at > ?3",
+            params![sid, jti, now],
+            |row| row.get(0),
+        )?;
+        if session_ok == 0 {
+            return Ok(None);
+        }
+        tx.execute(
+            "INSERT INTO api_tokens (user_id, name, token_prefix, token_hash, created_at, expires_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![user_id, name, token_prefix, token_hash, now, expires_at],
+        )?;
+        let id = tx.last_insert_rowid();
+        let row = tx.query_row(
+            &format!("SELECT {TOKEN_COLUMNS} FROM api_tokens WHERE id = ?1"),
+            params![id],
+            row_to_token,
+        )?;
+        tx.commit()?;
+        Ok(Some(row))
+    })
+    .await
+}
+
 /// Returns the token row only if it exists and has not expired.
 pub async fn find_valid_by_hash(
     pool: &Pool,
@@ -137,6 +184,19 @@ pub async fn revoke_all(pool: &Pool, user_id: i64) -> Result<usize, AppError> {
         )
     })
     .await
+}
+
+/// Returns whether the token id still exists and has not expired.
+pub async fn is_active_by_id(pool: &Pool, id: i64, now: i64) -> Result<bool, AppError> {
+    let count: i64 = db::interact(pool, move |conn| {
+        conn.query_row(
+            "SELECT COUNT(*) FROM api_tokens WHERE id = ?1 AND (expires_at IS NULL OR expires_at > ?2)",
+            params![id, now],
+            |row| row.get(0),
+        )
+    })
+    .await?;
+    Ok(count > 0)
 }
 
 /// Records token usage, throttled so one token writes at most once a minute.

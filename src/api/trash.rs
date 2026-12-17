@@ -81,6 +81,7 @@ pub(crate) async fn restore_entry(
         &state.canonical_root,
         id,
         query.rename.unwrap_or(false),
+        &state.blocked_extensions,
     )
     .await?;
 

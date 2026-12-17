@@ -28,6 +28,12 @@ async fn events_streams_dir_changed_on_file_creation() {
     let app = TestApp::spawn().await;
     let token = app.create_admin().await;
 
+    // Create and let the recursive watcher register the subdirectory before
+    // streaming; otherwise the directory-creation and file-write events race
+    // on Linux inotify and the file event can be missed.
+    std::fs::create_dir_all(app.root_dir.path().join("watched-dir")).unwrap();
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+
     let resp = app
         .client
         .get(app.url("/api/events"))

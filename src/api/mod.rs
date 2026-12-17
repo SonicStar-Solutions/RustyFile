@@ -7,6 +7,7 @@ pub mod favorites;
 pub mod files;
 pub mod health;
 pub mod hls;
+pub mod media;
 pub mod middleware;
 pub mod openapi;
 pub mod search;
@@ -40,20 +41,11 @@ const REQUEST_TIMEOUT_SECS: u64 = 30;
 /// chunks from slow links, so those routes get a much longer timeout.
 const SLOW_REQUEST_TIMEOUT_SECS: u64 = 300;
 
-fn parse_trusted_proxies(config_value: &str) -> Option<Vec<IpAddr>> {
-    let trimmed = config_value.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let addrs: Vec<IpAddr> = trimmed
+fn parse_trusted_proxies(config_value: &str) -> Vec<IpAddr> {
+    config_value
         .split(',')
         .filter_map(|s| s.trim().parse::<IpAddr>().ok())
-        .collect();
-    if addrs.is_empty() {
-        None
-    } else {
-        Some(addrs)
-    }
+        .collect()
 }
 
 pub(crate) fn extract_client_ip(
@@ -64,27 +56,27 @@ pub(crate) fn extract_client_ip(
     let peer_ip = peer_addr.map(|a| a.ip());
     let trusted = parse_trusted_proxies(trusted_proxies);
 
-    let should_trust_headers = match (&trusted, peer_ip) {
-        (None, _) => true,
-        (Some(list), Some(ip)) => list.contains(&ip),
-        (Some(_), None) => false,
-    };
+    // Forwarding headers are only honored when the direct peer is a configured
+    // trusted proxy. An empty or malformed list trusts no peer.
+    let should_trust_headers = matches!(
+        (peer_ip, trusted.is_empty()),
+        (Some(ip), false) if trusted.contains(&ip)
+    );
 
     if should_trust_headers {
-        if let Some(forwarded) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .map(|s| s.trim().to_string())
-        {
-            return forwarded;
-        }
-        if let Some(real_ip) = headers
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
-        {
-            return real_ip;
+        // Only the rightmost hop appended by the trusted proxy is trusted.
+        // Flatten every X-Forwarded-For header value, not just the first.
+        let mut hops: Vec<IpAddr> = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .filter_map(|s| s.trim().parse::<IpAddr>().ok())
+            .collect();
+        while let Some(ip) = hops.pop() {
+            if !trusted.contains(&ip) {
+                return ip.to_string();
+            }
         }
     }
 
@@ -98,7 +90,7 @@ pub fn build_router(state: AppState) -> Router {
 
     let cached_api_routes = Router::new()
         .nest("/health", health::routes())
-        .nest("/setup", setup::routes())
+        .nest("/setup", setup::routes(state.clone()))
         .nest("/auth", auth::routes(state.clone()))
         .nest(
             "/fs/search",
@@ -112,6 +104,7 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/changes", changes::routes(state.clone()))
         .nest("/trash", trash::routes(state.clone()))
         .nest("/versions", versions::routes(state.clone()))
+        .nest("/media", media::routes(state.clone()))
         .nest("/favorites", favorites::favorite_routes(state.clone()))
         .nest("/recent", favorites::recent_routes(state.clone()))
         .nest("/system", system::routes(state.clone()))
@@ -124,7 +117,7 @@ pub fn build_router(state: AppState) -> Router {
         ));
 
     // Download routes set their own Cache-Control, so they're layered separately.
-    let download_routes = Router::new().nest("/fs/download", download::routes(state.clone()));
+    let download_routes = Router::new().nest("/fs/download", download::routes());
 
     let tus_routes = Router::new()
         .nest("/tus", tus::routes(state.clone()))
@@ -137,12 +130,13 @@ pub fn build_router(state: AppState) -> Router {
             middleware::rate_limit::api_rate_limit,
         ));
 
-    let hls_routes = Router::new()
-        .nest("/hls", hls::routes(state.clone()))
-        .route_layer(axum_mw::from_fn_with_state(
-            state.clone(),
-            middleware::rate_limit::api_rate_limit,
-        ));
+    let hls_routes =
+        Router::new()
+            .nest("/hls", hls::routes())
+            .route_layer(axum_mw::from_fn_with_state(
+                state.clone(),
+                middleware::rate_limit::api_rate_limit,
+            ));
 
     let cors = build_cors_layer(&state.config.cors_origins);
 
@@ -157,7 +151,7 @@ pub fn build_router(state: AppState) -> Router {
             tracing::info_span!(
                 "request",
                 method = %request.method(),
-                uri = %request.uri(),
+                path = %request.uri().path(),
                 client_ip = %client_ip,
             )
         });
@@ -313,17 +307,24 @@ mod tests {
     }
 
     #[test]
-    fn no_trusted_proxies_trusts_headers() {
+    fn no_trusted_proxies_ignores_headers() {
         let headers = xff("1.2.3.4");
         let ip = extract_client_ip(&headers, peer("10.0.0.1:9999"), "");
-        assert_eq!(ip, "1.2.3.4");
+        assert_eq!(ip, "10.0.0.1");
     }
 
     #[test]
-    fn xff_chain_uses_first_hop() {
+    fn xff_chain_uses_rightmost_untrusted_hop() {
         let headers = xff("1.2.3.4, 5.6.7.8, 9.10.11.12");
         let ip = extract_client_ip(&headers, peer("10.0.0.1:9999"), "10.0.0.1");
-        assert_eq!(ip, "1.2.3.4");
+        assert_eq!(ip, "9.10.11.12");
+    }
+
+    #[test]
+    fn malformed_trusted_list_fails_closed() {
+        let headers = xff("1.2.3.4");
+        let ip = extract_client_ip(&headers, peer("10.0.0.1:9999"), "not-an-ip");
+        assert_eq!(ip, "10.0.0.1");
     }
 
     #[test]
@@ -334,11 +335,23 @@ mod tests {
     }
 
     #[test]
-    fn x_real_ip_used_when_no_xff() {
+    fn x_real_ip_is_ignored_when_proxy_trusted() {
         let mut headers = HeaderMap::new();
         headers.insert("x-real-ip", HeaderValue::from_static("1.2.3.4"));
         let ip = extract_client_ip(&headers, peer("10.0.0.1:9999"), "10.0.0.1");
-        assert_eq!(ip, "1.2.3.4");
+        assert_eq!(ip, "10.0.0.1");
+    }
+
+    #[test]
+    fn all_forwarded_for_header_lines_are_parsed() {
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-for", HeaderValue::from_static("203.0.113.9"));
+        headers.append(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.7, 10.0.0.1"),
+        );
+        let ip = extract_client_ip(&headers, peer("10.0.0.1:9999"), "10.0.0.1");
+        assert_eq!(ip, "198.51.100.7");
     }
 
     #[test]

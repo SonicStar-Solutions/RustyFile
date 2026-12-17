@@ -5,13 +5,17 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
-use crate::api::middleware::auth::require_auth;
+use crate::api::middleware::auth::{require_auth, require_fresh_principal, Principal};
 use crate::db::user_repo;
 use crate::error::AppError;
 use crate::services::change_log::{self, ChangeKind};
 use crate::services::file_ops;
 use crate::services::search_index::SearchIndex;
 use crate::state::AppState;
+
+fn rel_path_of(canonical_root: &std::path::Path, resolved: &std::path::Path) -> String {
+    file_ops::relative_path_string(resolved.strip_prefix(canonical_root).unwrap_or(resolved))
+}
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
@@ -347,10 +351,18 @@ pub(crate) async fn save_file(
     State(state): State<AppState>,
     Path(user_path): Path<String>,
     Extension(_user): Extension<user_repo::User>,
+    Extension(principal): Extension<Principal>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<(StatusCode, HeaderMap, Json<MutationResponse>), AppError> {
+    require_fresh_principal(&state, &principal).await?;
     let resolved = file_ops::safe_resolve(&state.canonical_root, &user_path)?;
+    if resolved == *state.canonical_root {
+        return Err(AppError::Forbidden(
+            "Cannot write to the root directory".into(),
+        ));
+    }
+    let rel_path = rel_path_of(&state.canonical_root, &resolved);
 
     let existing_metadata = tokio::fs::metadata(&resolved).await.ok();
     check_preconditions(&headers, existing_metadata.as_ref())?;
@@ -366,25 +378,25 @@ pub(crate) async fn save_file(
         &state.db,
         &state.config.data_dir,
         &resolved,
-        &user_path,
+        &rel_path,
         Some(&new_hash),
     )
     .await
     {
-        tracing::warn!(path = %user_path, "Failed to snapshot file version: {e}");
+        tracing::warn!(path = %rel_path, "Failed to snapshot file version: {e}");
     }
 
-    file_ops::write_file(&resolved, &body).await?;
+    file_ops::write_file(&state.canonical_root, &resolved, &body).await?;
 
     if let Some(parent) = resolved.parent() {
         let key = parent.to_string_lossy().into_owned();
         state.dir_cache.invalidate(&key).await;
     }
 
-    change_log::record_best_effort(&state.db, &user_path, ChangeKind::Modified, None).await;
+    change_log::record_best_effort(&state.db, &rel_path, ChangeKind::Modified, None).await;
 
     let indexer = state.search_indexer.clone();
-    let idx_path = user_path.clone();
+    let idx_path = rel_path;
     tokio::spawn(async move {
         let _ = indexer.upsert(&idx_path).await;
     });
@@ -424,8 +436,10 @@ pub(crate) async fn create(
     State(state): State<AppState>,
     Path(user_path): Path<String>,
     Extension(_user): Extension<user_repo::User>,
+    Extension(principal): Extension<Principal>,
     Json(body): Json<CreateBody>,
 ) -> Result<(StatusCode, Json<MutationResponse>), AppError> {
+    require_fresh_principal(&state, &principal).await?;
     match body.kind {
         CreateKind::Directory => {}
         CreateKind::Unknown => {
@@ -436,6 +450,7 @@ pub(crate) async fn create(
     }
 
     let resolved = file_ops::safe_resolve(&state.canonical_root, &user_path)?;
+    let rel_path = rel_path_of(&state.canonical_root, &resolved);
 
     file_ops::create_directory(&resolved).await?;
 
@@ -444,10 +459,10 @@ pub(crate) async fn create(
         state.dir_cache.invalidate(&key).await;
     }
 
-    change_log::record_best_effort(&state.db, &user_path, ChangeKind::Created, None).await;
+    change_log::record_best_effort(&state.db, &rel_path, ChangeKind::Created, None).await;
 
     let indexer = state.search_indexer.clone();
-    let idx_path = user_path.clone();
+    let idx_path = rel_path;
     tokio::spawn(async move {
         let _ = indexer.upsert(&idx_path).await;
     });
@@ -530,9 +545,17 @@ pub(crate) async fn remove(
     Path(user_path): Path<String>,
     Query(query): Query<DeleteQuery>,
     Extension(_user): Extension<user_repo::User>,
+    Extension(principal): Extension<Principal>,
     headers: HeaderMap,
 ) -> Result<Json<MutationResponse>, AppError> {
+    require_fresh_principal(&state, &principal).await?;
     let resolved = file_ops::safe_resolve(&state.canonical_root, &user_path)?;
+    if resolved == *state.canonical_root {
+        return Err(AppError::Forbidden(
+            "Cannot remove the root directory".into(),
+        ));
+    }
+    let rel_path = rel_path_of(&state.canonical_root, &resolved);
 
     // Need is_dir before removal to choose index removal strategy.
     let metadata = tokio::fs::metadata(&resolved)
@@ -544,13 +567,24 @@ pub(crate) async fn remove(
     let permanent = query.permanent.unwrap_or(false);
     let message = if permanent {
         file_ops::delete(&state.canonical_root, &resolved).await?;
+        if let Err(e) = crate::services::versions::purge_path_versions(
+            &state.db,
+            &state.config.data_dir,
+            &rel_path,
+            None,
+        )
+        .await
+        {
+            tracing::warn!(path = %rel_path, "Failed to purge versions after permanent delete: {e}");
+        }
         format!("Deleted: {user_path}")
     } else {
         crate::services::trash::move_to_trash(
             &state.db,
             &state.config.data_dir,
+            &state.canonical_root,
             &resolved,
-            &user_path,
+            &rel_path,
         )
         .await?;
         format!("Moved to trash: {user_path}")
@@ -561,10 +595,13 @@ pub(crate) async fn remove(
         state.dir_cache.invalidate(&key).await;
     }
 
-    change_log::record_best_effort(&state.db, &user_path, ChangeKind::Deleted, None).await;
+    change_log::record_best_effort(&state.db, &rel_path, ChangeKind::Deleted, None).await;
+
+    // Drop cached HLS sources/segments for the removed file or tree.
+    crate::api::hls::evict_hls_sources(&state, &resolved, is_dir).await;
 
     let indexer = state.search_indexer.clone();
-    let idx_path = user_path.clone();
+    let idx_path = rel_path;
     tokio::spawn(async move {
         if is_dir {
             let _ = indexer.remove_prefix(&idx_path).await;
@@ -595,11 +632,27 @@ pub(crate) async fn rename_item(
     State(state): State<AppState>,
     Path(user_path): Path<String>,
     Extension(_user): Extension<user_repo::User>,
+    Extension(principal): Extension<Principal>,
     headers: HeaderMap,
     Json(body): Json<RenameBody>,
 ) -> Result<Json<MutationResponse>, AppError> {
+    require_fresh_principal(&state, &principal).await?;
     let from = file_ops::safe_resolve(&state.canonical_root, &user_path)?;
     let to = file_ops::safe_resolve(&state.canonical_root, &body.destination)?;
+    if to == *state.canonical_root || from == *state.canonical_root {
+        return Err(AppError::Forbidden(
+            "Cannot rename the root directory".into(),
+        ));
+    }
+    if let Some(name) = to.file_name().and_then(|n| n.to_str()) {
+        file_ops::check_blocked_extension(name, &state.blocked_extensions)?;
+    }
+    let old_rel = rel_path_of(&state.canonical_root, &from);
+    let new_rel = rel_path_of(&state.canonical_root, &to);
+    let from_is_dir = tokio::fs::symlink_metadata(&from)
+        .await
+        .map(|m| m.is_dir())
+        .unwrap_or(false);
 
     let metadata = tokio::fs::symlink_metadata(&from)
         .await
@@ -617,17 +670,13 @@ pub(crate) async fn rename_item(
         state.dir_cache.invalidate(&key).await;
     }
 
-    change_log::record_best_effort(
-        &state.db,
-        &body.destination,
-        ChangeKind::Renamed,
-        Some(&user_path),
-    )
-    .await;
+    change_log::record_best_effort(&state.db, &new_rel, ChangeKind::Renamed, Some(&old_rel)).await;
+
+    crate::api::hls::evict_hls_sources(&state, &from, from_is_dir).await;
 
     let indexer = state.search_indexer.clone();
-    let old_path = user_path.clone();
-    let new_path = body.destination.clone();
+    let old_path = old_rel;
+    let new_path = new_rel;
     tokio::spawn(async move {
         let _ = indexer.rename_prefix(&old_path, &new_path).await;
     });

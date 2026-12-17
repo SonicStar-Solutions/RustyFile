@@ -11,7 +11,7 @@ use axum::Router;
 use futures_util::stream::Stream;
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::api::middleware::auth::require_auth;
+use crate::api::middleware::auth::{principal_is_active, require_auth, Principal};
 use crate::db::user_repo;
 use crate::state::AppState;
 
@@ -38,29 +38,42 @@ const KEEP_ALIVE_SECS: u64 = 15;
 pub(crate) async fn stream_events(
     State(state): State<AppState>,
     Extension(_user): Extension<user_repo::User>,
+    Extension(principal): Extension<Principal>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let rx = state.fs_events.subscribe();
+    let mut check = tokio::time::interval(Duration::from_secs(KEEP_ALIVE_SECS));
+    check.tick().await;
 
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        loop {
-            match rx.recv().await {
-                Ok(fs_event) => match Event::default().json_data(&fs_event) {
-                    Ok(event) => return Some((Ok(event), rx)),
-                    Err(e) => {
-                        tracing::error!("Failed to serialize fs event: {e}");
-                        continue;
+    let stream = futures_util::stream::unfold(
+        (rx, state, principal, check),
+        |(mut rx, state, principal, mut check)| async move {
+            loop {
+                tokio::select! {
+                    _ = check.tick() => {
+                        if !principal_is_active(&state, &principal).await {
+                            return None;
+                        }
                     }
-                },
-                // Missed events are fine: the client refetches the listing
-                // on the next event it does see.
-                Err(RecvError::Lagged(skipped)) => {
-                    tracing::debug!(skipped, "SSE subscriber lagged; skipping events");
-                    continue;
+                    msg = rx.recv() => match msg {
+                        Ok(fs_event) => match Event::default().json_data(&fs_event) {
+                            Ok(event) => return Some((Ok(event), (rx, state, principal, check))),
+                            Err(e) => {
+                                tracing::error!("Failed to serialize fs event: {e}");
+                                continue;
+                            }
+                        },
+                        // Missed events are fine: the client refetches the listing
+                        // on the next event it does see.
+                        Err(RecvError::Lagged(skipped)) => {
+                            tracing::debug!(skipped, "SSE subscriber lagged; skipping events");
+                            continue;
+                        }
+                        Err(RecvError::Closed) => return None,
+                    }
                 }
-                Err(RecvError::Closed) => return None,
             }
-        }
-    });
+        },
+    );
 
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(KEEP_ALIVE_SECS)))
 }

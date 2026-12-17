@@ -1,6 +1,6 @@
 # Stage 1: Build frontend
-FROM node:22-alpine AS frontend
-RUN npm install -g pnpm
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS frontend
+RUN npm install -g pnpm@12.29.0
 WORKDIR /app/frontend
 COPY frontend/pnpm-lock.yaml .
 RUN pnpm fetch --frozen-lockfile
@@ -10,18 +10,18 @@ COPY frontend/ .
 RUN pnpm run build
 
 # Stage 2: Build Rust binary
-FROM rust:1.88-alpine AS builder
+FROM rust:1.88-alpine@sha256:9dfaae478ecd298b6b5a039e1f2cc4fc040fc818a2de9aa78fa714dea036574d AS builder
 RUN apk add --no-cache musl-dev
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir src && echo 'fn main(){}' > src/main.rs && cargo build --release 2>/dev/null ; rm -rf src
+RUN mkdir src && echo 'fn main(){}' > src/main.rs && cargo build --release --locked 2>/dev/null ; rm -rf src
 COPY src/ src/
 COPY migrations/ migrations/
 COPY --from=frontend /app/frontend/dist frontend/dist
-RUN cargo build --release
+RUN cargo build --release --locked
 
 # Stage 3: Runtime
-FROM alpine:3.21
+FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
 RUN apk add --no-cache ca-certificates ffmpeg \
     && adduser -D -u 1000 rustyfile \
     && mkdir -p /data /config \

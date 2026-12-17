@@ -17,6 +17,7 @@ const EXPECTED_ROUTES: &[(&str, &[&str])] = &[
     ("/api/fs/{path}", &["get", "put", "post", "delete", "patch"]),
     ("/api/fs/search", &["get"]),
     ("/api/fs/download/{path}", &["get"]),
+    ("/api/media/sign", &["get"]),
     ("/api/tus", &["post", "options"]),
     ("/api/tus/{id}", &["head", "patch", "delete"]),
     ("/api/hls/playlist/{path}", &["get"]),

@@ -11,6 +11,14 @@ const MAX_SOURCE_BYTES: u64 = 20 * 1024 * 1024;
 /// Cap on extracted text to keep SQLite rows bounded.
 const MAX_EXTRACTED_CHARS: usize = 1_000_000;
 
+/// Bounds on OOXML extraction work (source files are capped at 20 MiB).
+const MAX_XML_ENTRIES: usize = 10_000;
+const MAX_TOTAL_XML_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(not(test))]
+const MAX_PDF_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(not(test))]
+const PDF_TIMEOUT_SECS: u64 = 30;
+
 /// Extensions this module can extract text from.
 pub fn is_extractable(extension: &str) -> bool {
     matches!(extension, "pdf" | "docx" | "pptx" | "xlsx")
@@ -43,21 +51,81 @@ pub fn extract_text(path: &Path, extension: &str) -> Option<String> {
     Some(text.chars().take(MAX_EXTRACTED_CHARS).collect())
 }
 
-fn extract_pdf(path: &Path) -> Option<String> {
-    match pdf_extract::extract_text(path) {
-        Ok(text) => Some(text),
-        Err(e) => {
-            tracing::debug!("PDF extraction failed for {}: {e}", path.display());
-            None
-        }
+pub fn maybe_run_pdf_worker() -> Option<i32> {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some("--internal-extract-pdf") {
+        return None;
     }
+    let Some(path) = args.next() else {
+        return Some(2);
+    };
+    let text = match pdf_extract::extract_text(Path::new(&path)) {
+        Ok(text) => text.chars().take(MAX_EXTRACTED_CHARS).collect::<String>(),
+        Err(_) => return Some(1),
+    };
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    if out.write_all(text.as_bytes()).is_err() {
+        return Some(1);
+    }
+    Some(0)
+}
+
+#[cfg(not(test))]
+fn extract_pdf(path: &Path) -> Option<String> {
+    use std::process::{Command, Stdio};
+    use wait_timeout::ChildExt;
+
+    let exe = std::env::current_exe().ok()?;
+    let mut child = Command::new(exe)
+        .arg("--internal-extract-pdf")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        let _ =
+            std::io::Read::take(stdout, (MAX_PDF_OUTPUT_BYTES + 1) as u64).read_to_end(&mut buf);
+        buf
+    });
+    let Some(status) = child
+        .wait_timeout(std::time::Duration::from_secs(PDF_TIMEOUT_SECS))
+        .ok()?
+    else {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = reader.join();
+        return None;
+    };
+    let bytes = reader.join().ok()?;
+    if bytes.len() > MAX_PDF_OUTPUT_BYTES || !status.success() {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+#[cfg(test)]
+fn extract_pdf(path: &Path) -> Option<String> {
+    pdf_extract::extract_text(path)
+        .ok()
+        .map(|text| text.chars().take(MAX_EXTRACTED_CHARS).collect())
 }
 
 fn extract_ooxml(path: &Path, extension: &str) -> Option<String> {
+    crate::services::archive::preflight_zip(path).ok()?;
     let file = std::fs::File::open(path).ok()?;
     let mut archive = zip::ZipArchive::new(file).ok()?;
-
     let mut text = String::new();
+    let mut seen_parts = std::collections::HashSet::new();
+    let mut total_bytes = 0u64;
+    let mut processed = 0usize;
+    let mut char_count = 0usize;
+    const MAX_XML_ENTRY_BYTES: u64 = 8 * 1024 * 1024;
+
     for i in 0..archive.len() {
         let Ok(mut entry) = archive.by_index(i) else {
             continue;
@@ -65,16 +133,49 @@ fn extract_ooxml(path: &Path, extension: &str) -> Option<String> {
         if !wanted_xml(entry.name(), extension) {
             continue;
         }
-
-        let mut xml = String::new();
-        if entry.read_to_string(&mut xml).is_err() {
+        if !seen_parts.insert(entry.name().to_string()) {
             continue;
         }
+        processed += 1;
+        if processed > MAX_XML_ENTRIES {
+            break;
+        }
 
-        text.push_str(&strip_xml(&xml));
-        text.push('\n');
+        let allowance = MAX_XML_ENTRY_BYTES.min(MAX_TOTAL_XML_BYTES.saturating_sub(total_bytes));
+        if allowance == 0 {
+            break;
+        }
+        let mut xml_bytes = Vec::new();
+        if entry
+            .by_ref()
+            .take(allowance + 1)
+            .read_to_end(&mut xml_bytes)
+            .is_err()
+        {
+            continue;
+        }
+        if xml_bytes.len() as u64 > allowance {
+            break;
+        }
+        total_bytes += xml_bytes.len() as u64;
+        let xml = String::from_utf8_lossy(&xml_bytes);
 
-        if text.chars().count() >= MAX_EXTRACTED_CHARS {
+        let stripped = strip_xml(&xml);
+        let remaining = MAX_EXTRACTED_CHARS.saturating_sub(char_count);
+        if remaining == 0 {
+            break;
+        }
+        let mut added = 0usize;
+        for ch in stripped.chars().take(remaining) {
+            text.push(ch);
+            added += 1;
+        }
+        char_count += added;
+        if char_count < MAX_EXTRACTED_CHARS {
+            text.push('\n');
+            char_count += 1;
+        }
+        if char_count >= MAX_EXTRACTED_CHARS {
             break;
         }
     }

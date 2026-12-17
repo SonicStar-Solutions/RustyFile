@@ -13,7 +13,7 @@ use base64::Engine;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
-use crate::api::middleware::auth::{require_auth, Principal};
+use crate::api::middleware::auth::{require_auth, require_fresh_principal, Principal};
 use crate::db::{token_repo, user_repo};
 use crate::error::AppError;
 use crate::state::AppState;
@@ -90,7 +90,13 @@ fn generate_token() -> String {
 async fn list_tokens(
     State(state): State<AppState>,
     Extension(user): Extension<user_repo::User>,
+    Extension(principal): Extension<Principal>,
 ) -> Result<Json<TokenListResponse>, AppError> {
+    if !principal.is_jwt() {
+        return Err(AppError::Forbidden(
+            "Token management requires a web session".into(),
+        ));
+    }
     let rows = token_repo::list_by_user(&state.db, user.id).await?;
     Ok(Json(TokenListResponse {
         tokens: rows.into_iter().map(TokenView::from).collect(),
@@ -118,11 +124,20 @@ async fn create_token(
 ) -> Result<(StatusCode, Json<CreatedTokenView>), AppError> {
     // Minting requires a web session: a leaked API token must not be able to
     // create further tokens.
-    if !matches!(principal, Principal::Jwt) {
+    if !principal.is_jwt() {
         return Err(AppError::Forbidden(
             "API token creation requires a web session".into(),
         ));
     }
+    require_fresh_principal(&state, &principal).await?;
+    let (sid, jti) = match &principal {
+        Principal::Jwt { sid, jti, .. } => (sid.clone(), jti.clone()),
+        Principal::ApiToken { .. } => {
+            return Err(AppError::Forbidden(
+                "API token creation requires a web session".into(),
+            ))
+        }
+    };
 
     let name = body.name.trim();
     if name.is_empty() {
@@ -152,7 +167,11 @@ async fn create_token(
     let hash = token_repo::hash_token(&token);
     let prefix: String = token.chars().take(DISPLAY_PREFIX_LEN).collect();
 
-    let row = token_repo::create(&state.db, user.id, name, &prefix, &hash, expires_at).await?;
+    let row = token_repo::create_for_jwt_session(
+        &state.db, user.id, name, &prefix, &hash, expires_at, &sid, &jti,
+    )
+    .await?
+    .ok_or_else(|| AppError::Unauthorized("Session expired or revoked".into()))?;
 
     tracing::info!(token_id = row.id, name = %row.name, "API token created");
 
@@ -180,10 +199,19 @@ async fn create_token(
 async fn revoke_token(
     State(state): State<AppState>,
     Extension(user): Extension<user_repo::User>,
+    Extension(principal): Extension<Principal>,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, AppError> {
+    if !principal.is_jwt() {
+        return Err(AppError::Forbidden(
+            "Token management requires a web session".into(),
+        ));
+    }
     if token_repo::revoke(&state.db, user.id, id).await? {
         tracing::info!(token_id = id, "API token revoked");
+        if let Err(e) = crate::state::rotate_media_secret(&state).await {
+            tracing::warn!("Failed to rotate media secret after token revoke: {e}");
+        }
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(AppError::NotFound("API token not found".into()))

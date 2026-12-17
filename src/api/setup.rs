@@ -61,12 +61,6 @@ pub(crate) async fn create_admin(
         return Err(AppError::SetupExpired);
     }
 
-    // Guard against race conditions.
-    if user_repo::admin_exists(&state.db).await? {
-        state.setup_guard.mark_complete();
-        return Err(AppError::Conflict("Admin account already exists".into()));
-    }
-
     let username = body.username.trim();
     if username.len() < 3 || username.len() > 32 {
         return Err(AppError::BadRequest(
@@ -100,24 +94,45 @@ pub(crate) async fn create_admin(
         return Err(AppError::BadRequest("Passwords do not match".into()));
     }
 
-    let password_hash = user_repo::hash_password(&body.password)?;
+    // Atomically claim the single setup slot before hashing so concurrent
+    // unauthenticated requests cannot create multiple admins or pile up Argon2.
+    if !state.setup_guard.try_claim() {
+        if user_repo::admin_exists(&state.db).await? {
+            return Err(AppError::Conflict("Admin account already exists".into()));
+        }
+        return Err(AppError::Conflict(
+            "Setup is already in progress or complete".into(),
+        ));
+    }
+
+    if user_repo::admin_exists(&state.db).await? {
+        state.setup_guard.mark_complete();
+        return Err(AppError::Conflict("Admin account already exists".into()));
+    }
+
+    let password_hash = match user_repo::hash_password(&body.password) {
+        Ok(hash) => hash,
+        Err(e) => {
+            state.setup_guard.release_claim();
+            return Err(e);
+        }
+    };
     let user = match user_repo::create_user(&state.db, username, &password_hash, "admin").await {
         Ok(user) => user,
         Err(AppError::Database(ref e)) if e.to_string().contains("UNIQUE constraint failed") => {
-            state.setup_guard.mark_complete();
+            state.setup_guard.release_claim();
             return Err(AppError::Conflict("Username already taken".into()));
         }
-        Err(e) => return Err(e),
+        Err(e) => {
+            state.setup_guard.release_claim();
+            return Err(e);
+        }
     };
 
     state.setup_guard.mark_complete();
 
-    let token = auth::create_token(
-        user.id,
-        &user.role,
-        &state.jwt_secret,
-        state.config.jwt_expiry_hours,
-    )?;
+    let (token, _sid) =
+        auth::issue_session_token(&state, user.id, &user.role, user.auth_epoch).await?;
 
     let cookie = auth::build_auth_cookie(
         &token,
@@ -132,8 +147,13 @@ pub(crate) async fn create_admin(
     ))
 }
 
-pub fn routes() -> Router<AppState> {
+pub fn routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/status", get(setup_status))
         .route("/admin", post(create_admin))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state,
+            crate::api::middleware::rate_limit::api_rate_limit,
+        ))
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
 }

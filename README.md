@@ -111,7 +111,7 @@ RustyFile is a single-owner drive designed to back a custom mobile app (the refe
 4. Sync incrementally: keep the last change id and call `GET /api/changes?since=<cursor>`; when the response has `reset: true`, re-list the tree and continue from `next_cursor`.
 5. Upload large files with TUS (`/api/tus`) for resumability; send `If-Match` with the ETag from file info when saving edits.
 
-API tokens can browse and modify files, but cannot mint new tokens, change the password, or manage 2FA -- those require a web session (JWT).
+API tokens can browse and modify files, but cannot mint or manage tokens, change the password, or manage 2FA -- those require a web session (JWT).
 
 ## Configuration
 
@@ -140,7 +140,7 @@ CLI flags  >  Environment variables (RUSTYFILE_*)  >  config.toml  >  Defaults
 | `--setup-timeout-minutes` | `RUSTYFILE_SETUP_TIMEOUT_MINUTES` | `5` | Setup wizard timeout |
 | `--tus-expiry-hours` | `RUSTYFILE_TUS_EXPIRY_HOURS` | `24` | Hours before incomplete uploads expire |
 | `--cors-origins` | `RUSTYFILE_CORS_ORIGINS` | `same-origin` | Allowed CORS origins (comma-separated) |
-| `--trusted-proxies` | `RUSTYFILE_TRUSTED_PROXIES` | `127.0.0.1` | Trusted proxy IPs for X-Forwarded-For (comma-separated) |
+| `--trusted-proxies` | `RUSTYFILE_TRUSTED_PROXIES` | `127.0.0.1` | Trusted proxy IPs whose appended rightmost X-Forwarded-For hop is trusted (comma-separated; `X-Real-IP` is ignored) |
 | `--secure-cookie` | `RUSTYFILE_SECURE_COOKIE` | `true` | Set Secure flag on auth cookies (disable for HTTP dev) |
 | `--blocked-upload-extensions` | `RUSTYFILE_BLOCKED_UPLOAD_EXTENSIONS` | `.php,.phtml,...` | Blocked upload extensions (comma-separated) |
 | `--api-rate-limit` | `RUSTYFILE_API_RATE_LIMIT` | `60` | Max requests per IP per minute for expensive endpoints (search, thumbs, HLS) |
@@ -389,9 +389,9 @@ frontend/                  -- React 19 + TypeScript + Vite + Tailwind CSS SPA
 - `X-Content-Type-Options: nosniff`, `X-Frame-Options`
 - `Cache-Control: no-store` on API responses (except thumbnails/HLS which are `immutable`), `private` on downloads
 - Atomic writes via temp file + rename (no corruption on crash)
-- 5-minute setup timeout, then locked until restart
+- 5-minute first-run setup timeout persisted across restarts; once expired, no admin can be created without an operator reset
 - Explicit CORS method/header allowlist
-- Client IP logging via X-Forwarded-For / X-Real-IP with trusted proxy validation
+- Client IP extraction trusts only the rightmost X-Forwarded-For hop appended by a configured trusted proxy (all header lines are parsed; `X-Real-IP` is ignored)
 - HttpOnly, SameSite=Strict auth cookies with optional Secure flag
 - Per-IP rate limiting on login (10 attempts / 15 minutes) and expensive API endpoints
 - Argon2 DoS protection via max password length (128)

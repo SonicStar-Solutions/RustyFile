@@ -15,6 +15,11 @@ use crate::error::AppError;
 const CLEANUP_INTERVAL_SECS: u64 = 24 * 60 * 60;
 const COPY_BUF_BYTES: usize = 64 * 1024;
 
+/// Serializes version-row insertion and blob cleanup so a concurrent prune or
+/// purge cannot delete a content-addressed blob a snapshot is about to record.
+static BLOB_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 pub fn versions_dir(data_dir: &str) -> PathBuf {
     Path::new(data_dir).join("versions")
 }
@@ -29,8 +34,8 @@ pub async fn snapshot(
     rel_path: &str,
     new_content_hash: Option<&str>,
 ) -> Result<(), AppError> {
-    match tokio::fs::metadata(resolved).await {
-        Ok(metadata) if metadata.is_file() => metadata,
+    match tokio::fs::symlink_metadata(resolved).await {
+        Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_file() => metadata,
         _ => return Ok(()),
     };
 
@@ -38,6 +43,11 @@ pub async fn snapshot(
     tokio::fs::create_dir_all(&dir)
         .await
         .map_err(AppError::Io)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).await;
+    }
 
     // Stream into a temp file while hashing, so large files never sit in
     // memory.
@@ -50,6 +60,7 @@ pub async fn snapshot(
         }
     };
 
+    let _guard = BLOB_LOCK.lock().await;
     if version_repo::latest_hash(pool, rel_path).await?.as_deref() == Some(hash.as_str())
         || new_content_hash == Some(hash.as_str())
     {
@@ -70,6 +81,45 @@ pub async fn snapshot(
     Ok(())
 }
 
+/// Deletes version rows for a path tree and removes now-unreferenced blobs
+/// while holding the same lock as snapshot/prune.
+pub(crate) async fn purge_path_versions(
+    pool: &Pool,
+    data_dir: &str,
+    path: &str,
+    not_after: Option<i64>,
+) -> Result<(), AppError> {
+    let _guard = BLOB_LOCK.lock().await;
+    let hashes = version_repo::delete_for_path_tree(pool, path, not_after).await?;
+    remove_unreferenced_blobs(pool, data_dir, hashes).await?;
+    Ok(())
+}
+
+async fn remove_unreferenced_blobs(
+    pool: &Pool,
+    data_dir: &str,
+    hashes: Vec<String>,
+) -> Result<usize, AppError> {
+    if hashes.is_empty() {
+        return Ok(0);
+    }
+    let referenced: std::collections::HashSet<String> = version_repo::referenced_hashes(pool)
+        .await?
+        .into_iter()
+        .collect();
+    let dir = versions_dir(data_dir);
+    let mut removed_blobs = 0;
+    for hash in hashes {
+        if referenced.contains(&hash) {
+            continue;
+        }
+        if tokio::fs::remove_file(dir.join(&hash)).await.is_ok() {
+            removed_blobs += 1;
+        }
+    }
+    Ok(removed_blobs)
+}
+
 /// Restores version `id` over its path. The current content is snapshotted
 /// first, so a restore is itself undoable. Returns the affected path.
 pub async fn restore(
@@ -77,6 +127,7 @@ pub async fn restore(
     data_dir: &str,
     canonical_root: &Path,
     id: i64,
+    blocked_extensions: &std::collections::HashSet<String>,
 ) -> Result<String, AppError> {
     let entry = version_repo::find(pool, id)
         .await?
@@ -88,6 +139,13 @@ pub async fn restore(
     }
 
     let target = crate::services::file_ops::safe_resolve(canonical_root, &entry.path)?;
+    if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
+        crate::services::file_ops::check_blocked_extension(name, blocked_extensions)?;
+    }
+    let canonical_rel = target
+        .strip_prefix(canonical_root)
+        .map(crate::services::file_ops::relative_path_string)
+        .unwrap_or_else(|_| entry.path.clone());
 
     if let Some(parent) = target.parent() {
         tokio::fs::create_dir_all(parent)
@@ -96,15 +154,27 @@ pub async fn restore(
     }
 
     // Keep the content being replaced.
-    snapshot(pool, data_dir, &target, &entry.path, None).await?;
+    snapshot(pool, data_dir, &target, &canonical_rel, None).await?;
 
     let tmp = target.with_file_name(format!(".rustyfile_tmp_{}", uuid::Uuid::new_v4()));
-    tokio::fs::copy(&source, &tmp).await.map_err(AppError::Io)?;
+    {
+        let mut src = tokio::fs::File::open(&source).await.map_err(AppError::Io)?;
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut dst = opts.open(&tmp).await.map_err(AppError::Io)?;
+        tokio::io::copy(&mut src, &mut dst)
+            .await
+            .map_err(AppError::Io)?;
+        dst.flush().await.map_err(AppError::Io)?;
+        dst.sync_all().await.map_err(AppError::Io)?;
+    }
     tokio::fs::rename(&tmp, &target)
         .await
         .map_err(AppError::Io)?;
 
-    Ok(entry.path)
+    Ok(canonical_rel)
 }
 
 /// Removes version rows and payload blobs according to the retention policy.
@@ -115,6 +185,7 @@ pub async fn prune(
     max_per_file: u32,
     retention_days: u64,
 ) -> Result<usize, AppError> {
+    let _guard = BLOB_LOCK.lock().await;
     let mut removed_hashes = Vec::new();
 
     if retention_days > 0 {
@@ -129,23 +200,7 @@ pub async fn prune(
         }
     }
 
-    let referenced: std::collections::HashSet<String> = version_repo::referenced_hashes(pool)
-        .await?
-        .into_iter()
-        .collect();
-
-    let mut removed_blobs = 0;
-    for hash in removed_hashes {
-        if referenced.contains(&hash) {
-            continue;
-        }
-        let blob = versions_dir(data_dir).join(&hash);
-        if tokio::fs::remove_file(&blob).await.is_ok() {
-            removed_blobs += 1;
-        }
-    }
-
-    Ok(removed_blobs)
+    remove_unreferenced_blobs(pool, data_dir, removed_hashes).await
 }
 
 /// Spawns the daily retention task.
@@ -182,10 +237,13 @@ pub fn spawn_cleanup_task(
 
 /// Copies `source` to `destination` while hashing. Returns (hex hash, bytes).
 async fn copy_and_hash(source: &Path, destination: &Path) -> Result<(String, u64), AppError> {
+    use tokio::io::AsyncWriteExt;
     let mut src = tokio::fs::File::open(source).await.map_err(AppError::Io)?;
-    let mut dst = tokio::fs::File::create(destination)
-        .await
-        .map_err(AppError::Io)?;
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut dst = opts.open(destination).await.map_err(AppError::Io)?;
 
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; COPY_BUF_BYTES];

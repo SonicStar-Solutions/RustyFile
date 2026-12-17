@@ -6,7 +6,9 @@ use tokio::net::TcpListener;
 
 use rustyfile::api::build_router;
 use rustyfile::config::AppConfig;
-use rustyfile::db::{create_pool, get_or_create_jwt_secret, run_migrations};
+use rustyfile::db::{
+    create_pool, get_or_create_jwt_secret, get_or_create_media_secret, run_migrations,
+};
 use rustyfile::services::search_index::SearchIndexer;
 use rustyfile::services::SearchIndex;
 use rustyfile::state::{AppState, SetupGuard};
@@ -61,10 +63,17 @@ impl TestApp {
             .await
             .expect("Failed to run migrations");
 
-        let setup_guard = Arc::new(SetupGuard::new(config.setup_timeout_minutes));
+        let setup_deadline =
+            rustyfile::db::get_or_create_setup_deadline(&pool, config.setup_timeout_minutes)
+                .await
+                .expect("Failed to get setup deadline");
+        let setup_guard = Arc::new(SetupGuard::from_deadline(setup_deadline));
         let jwt_secret = get_or_create_jwt_secret(&pool)
             .await
             .expect("Failed to get JWT secret");
+        let media_secret = get_or_create_media_secret(&pool)
+            .await
+            .expect("Failed to get media secret");
 
         let canonical_root = Arc::new(
             std::path::PathBuf::from(&config.root)
@@ -73,6 +82,10 @@ impl TestApp {
         );
 
         let login_limiter =
+            rustyfile::state::new_rate_limiter(std::num::NonZeroU32::new(100).unwrap(), 60);
+        let password_limiter =
+            rustyfile::state::new_rate_limiter(std::num::NonZeroU32::new(100).unwrap(), 60);
+        let account_limiter =
             rustyfile::state::new_rate_limiter(std::num::NonZeroU32::new(100).unwrap(), 60);
 
         let dummy_hash: Arc<str> = {
@@ -101,11 +114,6 @@ impl TestApp {
             .time_to_idle(std::time::Duration::from_secs(300))
             .build();
 
-        let token_blocklist = moka::future::Cache::builder()
-            .max_capacity(1000)
-            .time_to_live(std::time::Duration::from_secs(2 * 3600))
-            .build();
-
         let blocked_extensions: Arc<std::collections::HashSet<String>> = Arc::new(
             config
                 .blocked_upload_extensions
@@ -130,19 +138,25 @@ impl TestApp {
             config,
             setup_guard,
             jwt_secret: jwt_secret.into(),
+            media_secret: Arc::new(std::sync::RwLock::new(Arc::from(
+                media_secret.into_boxed_slice(),
+            ))),
+            media_secret_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             canonical_root,
             login_limiter,
+            password_limiter,
+            account_limiter,
             dummy_hash,
             dir_cache,
             thumb_worker,
             transcoder,
             hls_sources,
             search_indexer,
-            token_blocklist,
             api_limiter: rustyfile::state::new_rate_limiter(
                 std::num::NonZeroU32::new(120).unwrap(),
                 60,
             ),
+            archive_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
             blocked_extensions,
             fs_events,
         };

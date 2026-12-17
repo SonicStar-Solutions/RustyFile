@@ -1,3 +1,4 @@
+pub mod session_repo;
 pub mod token_repo;
 pub mod trash_repo;
 pub mod user_repo;
@@ -5,7 +6,7 @@ pub mod version_repo;
 
 use deadpool_sqlite::{Config, Pool, PoolConfig, Runtime};
 use rand::RngCore;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
 use crate::config::AppConfig;
 use crate::error::AppError;
@@ -17,6 +18,29 @@ const DB_POOL_MAX_SIZE: usize = 4;
 pub fn create_pool(config: &AppConfig) -> anyhow::Result<Pool> {
     let db_path = config.db_path();
 
+    // Create the database file owner-only before SQLite opens it, and tighten
+    // permissions on every subsequent start.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if !db_path.exists() {
+            if let Some(parent) = db_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&db_path)
+            {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
+    }
+
     let mut cfg = Config::new(&db_path);
     cfg.pool = Some(PoolConfig {
         max_size: DB_POOL_MAX_SIZE,
@@ -24,14 +48,25 @@ pub fn create_pool(config: &AppConfig) -> anyhow::Result<Pool> {
     });
     let pool = cfg.create_pool(Runtime::Tokio1)?;
 
-    // Restrict database file to owner-only access (contains JWT secret and password hashes).
-    #[cfg(unix)]
-    if db_path.exists() {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
-    }
-
     Ok(pool)
+}
+
+/// Tightens permissions on the SQLite database and its WAL/SHM side files.
+pub fn restrict_database_files(db_path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for suffix in ["", "-wal", "-shm"] {
+            let mut path = db_path.as_os_str().to_os_string();
+            path.push(suffix);
+            let path = std::path::PathBuf::from(path);
+            if path.exists() {
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = db_path;
 }
 
 pub(crate) async fn interact<F, T>(pool: &Pool, f: F) -> Result<T, AppError>
@@ -40,7 +75,14 @@ where
     T: Send + 'static,
 {
     let conn = pool.get().await?;
-    Ok(conn.interact(f).await??)
+    Ok(conn
+        .interact(move |conn| {
+            // Apply on every pooled connection, not only the migration one, so
+            // concurrent watcher/index writes wait instead of returning BUSY.
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            f(conn)
+        })
+        .await??)
 }
 
 pub async fn run_migrations(pool: &Pool) -> anyhow::Result<()> {
@@ -188,6 +230,24 @@ pub async fn run_migrations(pool: &Pool) -> anyhow::Result<()> {
             )?;
         }
 
+        if current_version < 13 {
+            tracing::info!("Applying migration V13: sessions and TOTP replay state");
+            conn.execute_batch(include_str!("../../migrations/V13__sessions_and_totp.sql"))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', 13)",
+                [],
+            )?;
+        }
+
+        if current_version < 14 {
+            tracing::info!("Applying migration V14: credential security epoch");
+            conn.execute_batch(include_str!("../../migrations/V14__auth_epoch.sql"))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', 14)",
+                [],
+            )?;
+        }
+
         Ok::<_, rusqlite::Error>(())
     })
     .await
@@ -198,23 +258,77 @@ pub async fn run_migrations(pool: &Pool) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn get_or_create_jwt_secret(pool: &Pool) -> Result<Vec<u8>, AppError> {
-    interact(pool, |conn| {
+async fn get_or_create_secret(pool: &Pool, key: &'static str) -> Result<Vec<u8>, AppError> {
+    interact(pool, move |conn| {
         let mut candidate = vec![0u8; 64];
         rand::rngs::OsRng.fill_bytes(&mut candidate);
 
         conn.execute(
-            "INSERT OR IGNORE INTO settings (key, value) VALUES ('jwt_secret', ?1)",
-            params![&candidate],
+            "INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)",
+            params![key, &candidate],
         )?;
 
         let secret: Vec<u8> = conn.query_row(
-            "SELECT value FROM settings WHERE key = 'jwt_secret'",
-            [],
+            "SELECT value FROM settings WHERE key = ?1",
+            params![key],
             |row| row.get(0),
         )?;
 
         Ok(secret)
+    })
+    .await
+}
+
+pub async fn get_or_create_jwt_secret(pool: &Pool) -> Result<Vec<u8>, AppError> {
+    get_or_create_secret(pool, "jwt_secret").await
+}
+
+pub async fn get_or_create_media_secret(pool: &Pool) -> Result<Vec<u8>, AppError> {
+    get_or_create_secret(pool, "media_secret").await
+}
+
+/// Replaces a signing secret in persistent storage and returns the new value.
+pub async fn rotate_secret(pool: &Pool, key: &'static str) -> Result<Vec<u8>, AppError> {
+    interact(pool, move |conn| {
+        let mut candidate = vec![0u8; 64];
+        rand::rngs::OsRng.fill_bytes(&mut candidate);
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+            params![key, &candidate],
+        )?;
+        Ok(candidate)
+    })
+    .await
+}
+
+/// Reads or initializes the absolute first-run setup deadline (unix seconds).
+/// Persisting it means a restart cannot reopen an expired setup window.
+pub async fn get_or_create_setup_deadline(
+    pool: &Pool,
+    timeout_minutes: u64,
+) -> Result<i64, AppError> {
+    let default_deadline = chrono::Utc::now().timestamp() + (timeout_minutes as i64) * 60;
+    interact(pool, move |conn| {
+        let existing: Option<i64> = conn
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'setup_deadline'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(deadline) = existing {
+            return Ok(deadline);
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES ('setup_deadline', ?1)",
+            params![default_deadline],
+        )?;
+        let deadline: i64 = conn.query_row(
+            "SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'setup_deadline'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(deadline)
     })
     .await
 }
