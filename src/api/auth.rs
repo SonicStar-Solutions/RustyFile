@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use totp_rs::{Algorithm, Secret, TOTP};
 
 use crate::api::middleware::auth::{require_auth, Principal};
-use crate::db::{session_repo, token_repo, user_repo};
+use crate::db::{session_repo, user_repo};
 use crate::error::AppError;
 use crate::state::AppState;
 
@@ -62,10 +62,13 @@ pub(crate) async fn issue_session_token(
     state: &AppState,
     user_id: i64,
     role: &str,
+    expected_epoch: i64,
 ) -> Result<(String, String), AppError> {
     let now = chrono::Utc::now().timestamp();
     let expires_at = now + (state.config.jwt_expiry_hours as i64) * 3600;
-    let session = session_repo::create(&state.db, user_id, expires_at, now).await?;
+    let session = session_repo::create(&state.db, user_id, expected_epoch, expires_at, now)
+        .await?
+        .ok_or_else(|| AppError::Unauthorized("Credentials changed; please log in again".into()))?;
     let token = create_token(
         user_id,
         role,
@@ -278,7 +281,8 @@ async fn login(
                 }
             }
 
-            let (token, _sid) = issue_session_token(&state, user.id, &user.role).await?;
+            let (token, _sid) =
+                issue_session_token(&state, user.id, &user.role, user.auth_epoch).await?;
 
             let cookie = build_auth_cookie(
                 &token,
@@ -567,7 +571,10 @@ async fn change_password(
         )));
     }
 
-    if !verify_user_password(&user, &body.current_password)? {
+    let fresh_user = user_repo::find_by_id(&state.db, user.id)
+        .await?
+        .ok_or_else(|| AppError::Unauthorized("User not found".into()))?;
+    if !verify_user_password(&fresh_user, &body.current_password)? {
         return Err(AppError::Unauthorized(
             "Current password is incorrect".into(),
         ));
@@ -580,15 +587,25 @@ async fn change_password(
     }
 
     let hash = user_repo::hash_password(&body.new_password)?;
-    user_repo::update_password(&state.db, user.id, &hash).await?;
+    let now = chrono::Utc::now().timestamp();
+    let changed = user_repo::update_password_and_revoke(
+        &state.db,
+        user.id,
+        &fresh_user.password_hash,
+        &hash,
+        now,
+    )
+    .await?;
+    if !changed {
+        return Err(AppError::Unauthorized(
+            "Password changed concurrently; please retry".into(),
+        ));
+    }
 
     // Credential change invalidates every existing session, API token and
     // signed media URL. The `revoke_tokens` flag is kept for API compatibility;
     // revocation is now always performed.
     let _ = body.revoke_tokens;
-    let now = chrono::Utc::now().timestamp();
-    session_repo::revoke_all_for_user(&state.db, user.id, now).await?;
-    token_repo::revoke_all(&state.db, user.id).await?;
     if let Err(e) = crate::state::rotate_media_secret(&state).await {
         tracing::warn!("Failed to rotate media secret on password change: {e}");
     }
@@ -712,8 +729,6 @@ async fn enable_2fa(
         return Err(AppError::Unauthorized("Invalid two-factor code".into()));
     }
 
-    user_repo::set_2fa_enabled(&state.db, user.id, true).await?;
-
     let recovery_codes: Vec<String> = (0..RECOVERY_CODE_COUNT)
         .map(|_| generate_recovery_code())
         .collect();
@@ -721,11 +736,9 @@ async fn enable_2fa(
     for code in &recovery_codes {
         hashes.push(user_repo::hash_password(code)?);
     }
-    user_repo::replace_recovery_codes(&state.db, user.id, hashes).await?;
+    user_repo::complete_2fa_enable(&state.db, user.id, hashes).await?;
 
     // A security-setting change invalidates pre-existing sessions and signed URLs.
-    let now = chrono::Utc::now().timestamp();
-    session_repo::revoke_all_for_user(&state.db, user.id, now).await?;
     if let Err(e) = crate::state::rotate_media_secret(&state).await {
         tracing::warn!("Failed to rotate media secret on 2FA enable: {e}");
     }
@@ -780,7 +793,10 @@ async fn disable_2fa(
         return Err(AppError::BadRequest("Invalid verification input".into()));
     }
 
-    if !verify_user_password(&user, &body.password)? {
+    let fresh_user = user_repo::find_by_id(&state.db, user.id)
+        .await?
+        .ok_or_else(|| AppError::Unauthorized("User not found".into()))?;
+    if !verify_user_password(&fresh_user, &body.password)? {
         return Err(AppError::Unauthorized("Password is incorrect".into()));
     }
 
@@ -803,9 +819,19 @@ async fn disable_2fa(
         ));
     }
 
-    user_repo::delete_2fa(&state.db, user.id).await?;
     let now = chrono::Utc::now().timestamp();
-    session_repo::revoke_all_for_user(&state.db, user.id, now).await?;
+    let changed = user_repo::disable_2fa_if_password_matches(
+        &state.db,
+        user.id,
+        &fresh_user.password_hash,
+        now,
+    )
+    .await?;
+    if !changed {
+        return Err(AppError::Unauthorized(
+            "Password changed concurrently; please retry".into(),
+        ));
+    }
     if let Err(e) = crate::state::rotate_media_secret(&state).await {
         tracing::warn!("Failed to rotate media secret on 2FA disable: {e}");
     }

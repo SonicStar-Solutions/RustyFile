@@ -232,6 +232,15 @@ pub async fn run_migrations(pool: &Pool) -> anyhow::Result<()> {
             )?;
         }
 
+        if current_version < 14 {
+            tracing::info!("Applying migration V14: credential security epoch");
+            conn.execute_batch(include_str!("../../migrations/V14__auth_epoch.sql"))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', 14)",
+                [],
+            )?;
+        }
+
         Ok::<_, rusqlite::Error>(())
     })
     .await

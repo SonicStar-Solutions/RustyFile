@@ -131,7 +131,8 @@ pub(crate) async fn create_admin(
 
     state.setup_guard.mark_complete();
 
-    let (token, _sid) = auth::issue_session_token(&state, user.id, &user.role).await?;
+    let (token, _sid) =
+        auth::issue_session_token(&state, user.id, &user.role, user.auth_epoch).await?;
 
     let cookie = auth::build_auth_cookie(
         &token,

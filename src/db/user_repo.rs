@@ -17,6 +17,8 @@ pub struct User {
     pub role: String,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(skip)]
+    pub auth_epoch: i64,
 }
 
 fn row_to_user(row: &rusqlite::Row) -> rusqlite::Result<User> {
@@ -27,6 +29,7 @@ fn row_to_user(row: &rusqlite::Row) -> rusqlite::Result<User> {
         role: row.get(3)?,
         created_at: row.get(4)?,
         updated_at: row.get(5)?,
+        auth_epoch: row.get(6)?,
     })
 }
 
@@ -70,7 +73,7 @@ pub(crate) async fn create_user(
         let id = conn.last_insert_rowid();
 
         conn.query_row(
-            "SELECT id, username, password_hash, role, created_at, updated_at \
+            "SELECT id, username, password_hash, role, created_at, updated_at, auth_epoch \
              FROM users WHERE id = ?1",
             rusqlite::params![id],
             row_to_user,
@@ -87,7 +90,7 @@ pub(crate) async fn find_by_username(
 
     db::interact(pool, move |conn| {
         let result = conn.query_row(
-            "SELECT id, username, password_hash, role, created_at, updated_at \
+            "SELECT id, username, password_hash, role, created_at, updated_at, auth_epoch \
              FROM users WHERE username = ?1",
             rusqlite::params![username],
             row_to_user,
@@ -105,7 +108,7 @@ pub(crate) async fn find_by_username(
 pub(crate) async fn find_by_id(pool: &Pool, user_id: i64) -> Result<Option<User>, AppError> {
     db::interact(pool, move |conn| {
         let result = conn.query_row(
-            "SELECT id, username, password_hash, role, created_at, updated_at \
+            "SELECT id, username, password_hash, role, created_at, updated_at, auth_epoch \
              FROM users WHERE id = ?1",
             rusqlite::params![user_id],
             row_to_user,
@@ -168,62 +171,6 @@ pub(crate) async fn upsert_2fa_secret(
     .await
 }
 
-pub(crate) async fn set_2fa_enabled(
-    pool: &Pool,
-    user_id: i64,
-    enabled: bool,
-) -> Result<(), AppError> {
-    let now = chrono::Utc::now().timestamp();
-    db::interact(pool, move |conn| {
-        conn.execute(
-            "UPDATE user_2fa SET enabled = ?1, updated_at = ?2 WHERE user_id = ?3",
-            rusqlite::params![i64::from(enabled), now, user_id],
-        )?;
-        Ok(())
-    })
-    .await
-}
-
-/// Removes the TOTP secret and all recovery codes.
-pub(crate) async fn delete_2fa(pool: &Pool, user_id: i64) -> Result<(), AppError> {
-    db::interact(pool, move |conn| {
-        conn.execute(
-            "DELETE FROM recovery_codes WHERE user_id = ?1",
-            rusqlite::params![user_id],
-        )?;
-        conn.execute(
-            "DELETE FROM user_2fa WHERE user_id = ?1",
-            rusqlite::params![user_id],
-        )?;
-        Ok(())
-    })
-    .await
-}
-
-/// Replaces all recovery codes with `hashes` (one per code).
-pub(crate) async fn replace_recovery_codes(
-    pool: &Pool,
-    user_id: i64,
-    hashes: Vec<String>,
-) -> Result<(), AppError> {
-    db::interact(pool, move |conn| {
-        let tx = conn.transaction()?;
-        tx.execute(
-            "DELETE FROM recovery_codes WHERE user_id = ?1",
-            rusqlite::params![user_id],
-        )?;
-        for hash in hashes {
-            tx.execute(
-                "INSERT INTO recovery_codes (user_id, code_hash) VALUES (?1, ?2)",
-                rusqlite::params![user_id, hash],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    })
-    .await
-}
-
 /// Unused recovery codes as `(id, hash)` pairs.
 pub(crate) async fn unused_recovery_codes(
     pool: &Pool,
@@ -257,18 +204,166 @@ pub(crate) async fn mark_recovery_code_used(pool: &Pool, id: i64) -> Result<bool
     Ok(changed == 1)
 }
 
-pub(crate) async fn update_password(
+/// Updates the password only if the hash verified by the handler is still
+/// current, bumps the security epoch, and revokes sessions + API tokens in one
+/// transaction. Returns false when another writer changed the password first.
+pub(crate) async fn update_password_and_revoke(
     pool: &Pool,
     user_id: i64,
-    password_hash: &str,
-) -> Result<(), AppError> {
-    let password_hash = password_hash.to_string();
+    expected_password_hash: &str,
+    new_password_hash: &str,
+    now: i64,
+) -> Result<bool, AppError> {
+    let expected = expected_password_hash.to_string();
+    let new_hash = new_password_hash.to_string();
     db::interact(pool, move |conn| {
-        conn.execute(
-            "UPDATE users SET password_hash = ?1 WHERE id = ?2",
-            rusqlite::params![password_hash, user_id],
+        let tx = conn.transaction()?;
+        let current: String = tx.query_row(
+            "SELECT password_hash FROM users WHERE id = ?1",
+            rusqlite::params![user_id],
+            |row| row.get(0),
         )?;
+        if current != expected {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE users SET password_hash = ?1, auth_epoch = auth_epoch + 1 WHERE id = ?2",
+            rusqlite::params![new_hash, user_id],
+        )?;
+        tx.execute(
+            "UPDATE sessions SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+            rusqlite::params![now, user_id],
+        )?;
+        tx.execute(
+            "DELETE FROM api_tokens WHERE user_id = ?1",
+            rusqlite::params![user_id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    })
+    .await
+}
+
+/// Enables 2FA, replaces recovery codes, bumps auth_epoch and revokes sessions
+/// atomically so an interleaved login cannot create a session without the new
+/// second factor.
+pub(crate) async fn complete_2fa_enable(
+    pool: &Pool,
+    user_id: i64,
+    recovery_hashes: Vec<String>,
+) -> Result<(), AppError> {
+    let now = chrono::Utc::now().timestamp();
+    db::interact(pool, move |conn| {
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE user_2fa SET enabled = 1, updated_at = ?1 WHERE user_id = ?2",
+            rusqlite::params![now, user_id],
+        )?;
+        tx.execute(
+            "UPDATE users SET auth_epoch = auth_epoch + 1 WHERE id = ?1",
+            rusqlite::params![user_id],
+        )?;
+        tx.execute(
+            "DELETE FROM recovery_codes WHERE user_id = ?1",
+            rusqlite::params![user_id],
+        )?;
+        for hash in recovery_hashes {
+            tx.execute(
+                "INSERT INTO recovery_codes (user_id, code_hash) VALUES (?1, ?2)",
+                rusqlite::params![user_id, hash],
+            )?;
+        }
+        tx.execute(
+            "UPDATE sessions SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+            rusqlite::params![now, user_id],
+        )?;
+        tx.commit()?;
         Ok(())
     })
     .await
+}
+
+/// Disables 2FA only if the password hash verified after body extraction is
+/// still current; bumps auth_epoch and revokes sessions in the same transaction.
+pub(crate) async fn disable_2fa_if_password_matches(
+    pool: &Pool,
+    user_id: i64,
+    expected_password_hash: &str,
+    now: i64,
+) -> Result<bool, AppError> {
+    let expected = expected_password_hash.to_string();
+    db::interact(pool, move |conn| {
+        let tx = conn.transaction()?;
+        let current: String = tx.query_row(
+            "SELECT password_hash FROM users WHERE id = ?1",
+            rusqlite::params![user_id],
+            |row| row.get(0),
+        )?;
+        if current != expected {
+            return Ok(false);
+        }
+        tx.execute(
+            "DELETE FROM recovery_codes WHERE user_id = ?1",
+            rusqlite::params![user_id],
+        )?;
+        tx.execute(
+            "DELETE FROM user_2fa WHERE user_id = ?1",
+            rusqlite::params![user_id],
+        )?;
+        tx.execute(
+            "UPDATE users SET auth_epoch = auth_epoch + 1 WHERE id = ?1",
+            rusqlite::params![user_id],
+        )?;
+        tx.execute(
+            "UPDATE sessions SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+            rusqlite::params![now, user_id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn password_swap_rejects_stale_expected_hash_and_bumps_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = deadpool_sqlite::Config::new(dir.path().join("test.db"));
+        let pool = cfg.create_pool(deadpool_sqlite::Runtime::Tokio1).unwrap();
+        crate::db::run_migrations(&pool).await.unwrap();
+        let conn = pool.get().await.unwrap();
+        let user_id: i64 = conn
+            .interact(|c| {
+                c.execute(
+                    "INSERT INTO users (username,password_hash,role) VALUES ('a','old','admin')",
+                    [],
+                )?;
+                Ok::<i64, rusqlite::Error>(c.last_insert_rowid())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!update_password_and_revoke(&pool, user_id, "stale", "new", 100)
+            .await
+            .unwrap());
+        assert!(update_password_and_revoke(&pool, user_id, "old", "new", 100)
+            .await
+            .unwrap());
+        let (hash, epoch): (String, i64) = conn
+            .interact(move |c| {
+                c.query_row(
+                    "SELECT password_hash, auth_epoch FROM users WHERE id = ?1",
+                    rusqlite::params![user_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hash, "new");
+        assert_eq!(epoch, 1);
+    }
 }

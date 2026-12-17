@@ -16,28 +16,31 @@ pub struct Session {
     pub jti: String,
 }
 
+/// Creates a session only if the user's security epoch still equals the epoch
+/// observed before expensive credential verification.
 pub async fn create(
     pool: &Pool,
     user_id: i64,
+    expected_epoch: i64,
     expires_at: i64,
     now: i64,
-) -> Result<Session, AppError> {
+) -> Result<Option<Session>, AppError> {
     let id = uuid::Uuid::new_v4().to_string();
     let jti = uuid::Uuid::new_v4().to_string();
     let id_for_db = id.clone();
     let jti_for_db = jti.clone();
 
-    db::interact(pool, move |conn| {
+    let inserted = db::interact(pool, move |conn| {
         conn.execute(
             "INSERT INTO sessions (id, user_id, jti, created_at, expires_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id_for_db, user_id, jti_for_db, now, expires_at],
-        )?;
-        Ok(())
+             SELECT ?1, ?2, ?3, ?4, ?5 \
+             WHERE EXISTS (SELECT 1 FROM users WHERE id = ?2 AND auth_epoch = ?6)",
+            params![id_for_db, user_id, jti_for_db, now, expires_at, expected_epoch],
+        )
     })
     .await?;
 
-    Ok(Session { id, jti })
+    Ok((inserted == 1).then_some(Session { id, jti }))
 }
 
 /// Whether `sid`/`jti` names the current, unrevoked, unexpired session key.
@@ -143,4 +146,36 @@ pub async fn consume_totp_step(pool: &Pool, user_id: i64, step: i64) -> Result<b
         Ok(true)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn test_pool() -> (Pool, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = deadpool_sqlite::Config::new(dir.path().join("test.db"));
+        let pool = cfg.create_pool(deadpool_sqlite::Runtime::Tokio1).unwrap();
+        crate::db::run_migrations(&pool).await.unwrap();
+        (pool, dir)
+    }
+
+    #[tokio::test]
+    async fn create_rejects_stale_epoch() {
+        let (pool, _dir) = test_pool().await;
+        let conn = pool.get().await.unwrap();
+        let user_id: i64 = conn
+            .interact(|c| {
+                c.execute(
+                    "INSERT INTO users (username,password_hash,role) VALUES ('a','h','admin')",
+                    [],
+                )?;
+                Ok::<i64, rusqlite::Error>(c.last_insert_rowid())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(create(&pool, user_id, 0, 1_000, 1).await.unwrap().is_some());
+        assert!(create(&pool, user_id, 99, 1_000, 1).await.unwrap().is_none());
+    }
 }
