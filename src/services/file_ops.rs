@@ -309,9 +309,7 @@ pub(crate) async fn write_file(
         .parent()
         .ok_or_else(|| AppError::BadRequest("Invalid file path".into()))?;
     if !parent.starts_with(canonical_root) {
-        return Err(AppError::Forbidden(
-            "Refusing to write outside root".into(),
-        ));
+        return Err(AppError::Forbidden("Refusing to write outside root".into()));
     }
 
     tokio::fs::create_dir_all(parent)
@@ -346,7 +344,9 @@ pub(crate) async fn write_file(
 }
 
 pub(crate) async fn create_private_dir_all(path: &std::path::Path) -> Result<(), AppError> {
-    tokio::fs::create_dir_all(path).await.map_err(AppError::Io)?;
+    tokio::fs::create_dir_all(path)
+        .await
+        .map_err(AppError::Io)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

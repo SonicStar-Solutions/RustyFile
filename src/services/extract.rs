@@ -88,8 +88,8 @@ fn extract_pdf(path: &Path) -> Option<String> {
     let stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || -> Vec<u8> {
         let mut buf = Vec::new();
-        let _ = std::io::Read::take(stdout, (MAX_PDF_OUTPUT_BYTES + 1) as u64)
-            .read_to_end(&mut buf);
+        let _ =
+            std::io::Read::take(stdout, (MAX_PDF_OUTPUT_BYTES + 1) as u64).read_to_end(&mut buf);
         buf
     });
     let Some(status) = child

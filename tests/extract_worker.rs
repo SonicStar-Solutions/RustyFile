@@ -40,7 +40,11 @@ fn internal_pdf_worker_runs_and_caps_output() {
         .arg(&pdf)
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("Hello worker PDF"), "got: {text}");
     assert!(out.stdout.len() <= 4 * 1024 * 1024);

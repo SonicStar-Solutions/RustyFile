@@ -346,12 +346,16 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(!update_password_and_revoke(&pool, user_id, "stale", "new", 100)
-            .await
-            .unwrap());
-        assert!(update_password_and_revoke(&pool, user_id, "old", "new", 100)
-            .await
-            .unwrap());
+        assert!(
+            !update_password_and_revoke(&pool, user_id, "stale", "new", 100)
+                .await
+                .unwrap()
+        );
+        assert!(
+            update_password_and_revoke(&pool, user_id, "old", "new", 100)
+                .await
+                .unwrap()
+        );
         let (hash, epoch): (String, i64) = conn
             .interact(move |c| {
                 c.query_row(

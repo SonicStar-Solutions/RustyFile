@@ -35,7 +35,14 @@ pub async fn create(
             "INSERT INTO sessions (id, user_id, jti, created_at, expires_at) \
              SELECT ?1, ?2, ?3, ?4, ?5 \
              WHERE EXISTS (SELECT 1 FROM users WHERE id = ?2 AND auth_epoch = ?6)",
-            params![id_for_db, user_id, jti_for_db, now, expires_at, expected_epoch],
+            params![
+                id_for_db,
+                user_id,
+                jti_for_db,
+                now,
+                expires_at,
+                expected_epoch
+            ],
         )
     })
     .await?;
@@ -176,6 +183,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(create(&pool, user_id, 0, 1_000, 1).await.unwrap().is_some());
-        assert!(create(&pool, user_id, 99, 1_000, 1).await.unwrap().is_none());
+        assert!(create(&pool, user_id, 99, 1_000, 1)
+            .await
+            .unwrap()
+            .is_none());
     }
 }

@@ -245,6 +245,12 @@ pub(crate) async fn segment(
         .body(body)?)
 }
 
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/playlist/{*path}", get(playlist))
+        .route("/segment/{source_key}/{index}", get(segment))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,10 +266,4 @@ mod tests {
             "public, max-age=0, immutable"
         );
     }
-}
-
-pub fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/playlist/{*path}", get(playlist))
-        .route("/segment/{source_key}/{index}", get(segment))
 }

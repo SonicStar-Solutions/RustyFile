@@ -168,14 +168,7 @@ async fn create_token(
     let prefix: String = token.chars().take(DISPLAY_PREFIX_LEN).collect();
 
     let row = token_repo::create_for_jwt_session(
-        &state.db,
-        user.id,
-        name,
-        &prefix,
-        &hash,
-        expires_at,
-        &sid,
-        &jti,
+        &state.db, user.id, name, &prefix, &hash, expires_at, &sid, &jti,
     )
     .await?
     .ok_or_else(|| AppError::Unauthorized("Session expired or revoked".into()))?;

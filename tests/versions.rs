@@ -151,11 +151,19 @@ async fn version_download_sets_restrictive_csp_and_nosniff() {
         .unwrap();
     assert_eq!(resp.status(), 200);
     assert_eq!(
-        resp.headers().get("content-security-policy").unwrap().to_str().unwrap(),
+        resp.headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "script-src 'none';"
     );
     assert_eq!(
-        resp.headers().get("x-content-type-options").unwrap().to_str().unwrap(),
+        resp.headers()
+            .get("x-content-type-options")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "nosniff"
     );
 }

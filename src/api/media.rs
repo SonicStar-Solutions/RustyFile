@@ -3,9 +3,7 @@ use axum::routing::get;
 use axum::{middleware, Json, Router};
 use serde::{Deserialize, Serialize};
 
-use crate::api::middleware::auth::{
-    require_auth, require_fresh_principal, Principal,
-};
+use crate::api::middleware::auth::{require_auth, require_fresh_principal, Principal};
 use crate::db::user_repo;
 use crate::error::AppError;
 use crate::services::media_sign::{

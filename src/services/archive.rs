@@ -463,10 +463,7 @@ pub(crate) fn preflight_zip(path: &Path) -> Result<(), AppError> {
         return Err(AppError::BadRequest("Invalid zip archive".into()));
     }
     let eocd_abs = len - tail_len + eocd_pos as u64;
-    if tail[..eocd_pos]
-        .windows(4)
-        .any(|w| w == b"PK\x05\x06")
-    {
+    if tail[..eocd_pos].windows(4).any(|w| w == b"PK\x05\x06") {
         return Err(AppError::BadRequest(
             "Archive contains ambiguous EOCD records".into(),
         ));
@@ -479,7 +476,9 @@ pub(crate) fn preflight_zip(path: &Path) -> Result<(), AppError> {
         tail[eocd_pos + 15],
     ]) as u64;
     if entry_count >= 0xFFFF || cd_size == u32::MAX as u64 {
-        return Err(AppError::BadRequest("ZIP64 archives are not supported".into()));
+        return Err(AppError::BadRequest(
+            "ZIP64 archives are not supported".into(),
+        ));
     }
     if entry_count > MAX_EXTRACT_ENTRIES {
         return Err(entry_count_error());
@@ -490,8 +489,7 @@ pub(crate) fn preflight_zip(path: &Path) -> Result<(), AppError> {
     let cd_start = eocd_abs
         .checked_sub(cd_size)
         .ok_or_else(|| AppError::BadRequest("Invalid central directory".into()))?;
-    file.seek(SeekFrom::Start(cd_start))
-        .map_err(AppError::Io)?;
+    file.seek(SeekFrom::Start(cd_start)).map_err(AppError::Io)?;
     let mut cd = vec![0u8; cd_size as usize];
     file.read_exact(&mut cd).map_err(AppError::Io)?;
     let mut pos = 0usize;
@@ -739,8 +737,14 @@ mod tests {
         let mut used = HashSet::new();
         let mut next = std::collections::HashMap::new();
         assert_eq!(dedupe_entry_name("a.txt", &mut used, &mut next), "a.txt");
-        assert_eq!(dedupe_entry_name("a.txt", &mut used, &mut next), "a (1).txt");
-        assert_eq!(dedupe_entry_name("a.txt", &mut used, &mut next), "a (2).txt");
+        assert_eq!(
+            dedupe_entry_name("a.txt", &mut used, &mut next),
+            "a (1).txt"
+        );
+        assert_eq!(
+            dedupe_entry_name("a.txt", &mut used, &mut next),
+            "a (2).txt"
+        );
         assert_eq!(dedupe_entry_name("dir", &mut used, &mut next), "dir");
         assert_eq!(dedupe_entry_name("dir", &mut used, &mut next), "dir (1)");
     }

@@ -198,10 +198,8 @@ impl VideoTranscoder for HlsTranscoder {
                 .map_err(|_| TranscodeError::IoError)?;
 
             let start_time = segment_index as f64 * self.segment_duration as f64;
-            let tmp_path = key_dir.join(format!(
-                ".{segment_index}.{}.tmp.ts",
-                uuid::Uuid::new_v4()
-            ));
+            let tmp_path =
+                key_dir.join(format!(".{segment_index}.{}.tmp.ts", uuid::Uuid::new_v4()));
             let mut cmd = tokio::process::Command::new("ffmpeg");
             cmd.args(["-y", "-ss", &format!("{start_time}"), "-i"])
                 .arg(source)

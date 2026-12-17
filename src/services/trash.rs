@@ -284,9 +284,7 @@ fn ensure_tree_not_blocked(root: &Path, blocked: &HashSet<String>) -> Result<(),
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
         if depth > 64 {
-            return Err(AppError::BadRequest(
-                "Directory too deep to restore".into(),
-            ));
+            return Err(AppError::BadRequest("Directory too deep to restore".into()));
         }
         for entry in std::fs::read_dir(&dir).map_err(AppError::Io)? {
             let entry = entry.map_err(AppError::Io)?;

@@ -100,13 +100,21 @@ async fn create_tus(app: &TestApp, token: &str, filename: &str, content: &[u8]) 
         .post(app.url("/api/tus"))
         .bearer_auth(token)
         .header("Upload-Length", content.len().to_string())
-        .header("Upload-Metadata", format!("filename {}", b64(filename.as_bytes())))
+        .header(
+            "Upload-Metadata",
+            format!("filename {}", b64(filename.as_bytes())),
+        )
         .header("Tus-Resumable", "1.0.0")
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), 201);
-    resp.headers().get("location").unwrap().to_str().unwrap().to_string()
+    resp.headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string()
 }
 
 #[tokio::test]
