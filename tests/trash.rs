@@ -218,3 +218,41 @@ async fn restore_reapplies_blocked_extension_policy() {
     assert_eq!(resp.status(), 400);
     assert!(!app.root_dir.path().join("evil.php").exists());
 }
+
+#[tokio::test]
+async fn purging_trashed_directory_removes_descendant_versions() {
+    let app = TestApp::spawn().await;
+    let token = app.create_admin().await;
+    app.write_file("dir/child.txt", b"v1");
+    let save = app
+        .client
+        .put(app.url("/api/fs/dir/child.txt"))
+        .bearer_auth(&token)
+        .body("v2")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save.status(), 200);
+
+    let id = trash_file(&app, &token, "dir").await;
+    let resp = app
+        .client
+        .delete(app.url(&format!("/api/trash/{id}")))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 204);
+
+    let versions: serde_json::Value = app
+        .client
+        .get(app.url("/api/versions?path=dir/child.txt"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(versions["versions"].as_array().unwrap().is_empty());
+}

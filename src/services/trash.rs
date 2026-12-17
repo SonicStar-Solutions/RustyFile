@@ -136,33 +136,18 @@ pub async fn purge(pool: &Pool, data_dir: &str, id: i64) -> Result<(), AppError>
         .ok_or_else(|| AppError::NotFound("Trash entry not found".into()))?;
 
     remove_payload(data_dir, &entry).await?;
-    purge_versions_for_path(pool, data_dir, &entry.original_path).await;
+    if let Err(e) = crate::services::versions::purge_path_versions(
+        pool,
+        data_dir,
+        &entry.original_path,
+        Some(entry.trashed_at),
+    )
+    .await
+    {
+        tracing::warn!("Failed to purge file versions for trashed path: {e}");
+    }
     trash_repo::delete(pool, id).await?;
     Ok(())
-}
-
-/// Removes version rows and any now-unreferenced payload blobs for a path.
-async fn purge_versions_for_path(pool: &Pool, data_dir: &str, original_path: &str) {
-    match crate::db::version_repo::delete_for_path(pool, original_path).await {
-        Ok(hashes) if !hashes.is_empty() => {
-            match crate::db::version_repo::referenced_hashes(pool).await {
-                Ok(referenced) => {
-                    let referenced: std::collections::HashSet<String> =
-                        referenced.into_iter().collect();
-                    let dir = crate::services::versions::versions_dir(data_dir);
-                    for hash in hashes {
-                        if referenced.contains(&hash) {
-                            continue;
-                        }
-                        let _ = tokio::fs::remove_file(dir.join(&hash)).await;
-                    }
-                }
-                Err(e) => tracing::warn!("Failed to list referenced version hashes: {e}"),
-            }
-        }
-        Ok(_) => {}
-        Err(e) => tracing::warn!("Failed to delete file versions for purged path: {e}"),
-    }
 }
 
 /// Permanently deletes entries trashed before `cutoff_ts`. Returns the count.
@@ -175,7 +160,16 @@ pub async fn purge_expired(pool: &Pool, data_dir: &str, cutoff_ts: i64) -> Resul
             tracing::warn!(id = entry.id, "Failed to remove trashed payload: {e}");
             continue;
         }
-        purge_versions_for_path(pool, data_dir, &entry.original_path).await;
+        if let Err(e) = crate::services::versions::purge_path_versions(
+            pool,
+            data_dir,
+            &entry.original_path,
+            Some(entry.trashed_at),
+        )
+        .await
+        {
+            tracing::warn!("Failed to purge file versions for expired trashed path: {e}");
+        }
         trash_repo::delete(pool, entry.id).await?;
         purged += 1;
     }

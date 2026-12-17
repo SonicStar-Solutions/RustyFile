@@ -176,6 +176,47 @@ pub async fn delete_for_path(pool: &Pool, path: &str) -> Result<Vec<String>, App
     .await
 }
 
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Deletes version rows for `path` and all descendants (`path/%`). When
+/// `not_after` is set, only rows created at or before that timestamp are
+/// removed (used by trash purge to preserve versions of a newer reused path).
+pub(crate) async fn delete_for_path_tree(
+    pool: &Pool,
+    path: &str,
+    not_after: Option<i64>,
+) -> Result<Vec<String>, AppError> {
+    let path = path.to_string();
+    let prefix = format!("{}/%", escape_like(&path));
+    db::interact(pool, move |conn| {
+        let sql_rows = "SELECT content_hash FROM file_versions \
+            WHERE (path = ?1 OR path LIKE ?2 ESCAPE '\\') \
+              AND (?3 IS NULL OR created_at <= ?3)";
+        let mut stmt = conn.prepare(sql_rows)?;
+        let hashes = stmt
+            .query_map(params![path, prefix, not_after], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        conn.execute(
+            "DELETE FROM file_versions WHERE (path = ?1 OR path LIKE ?2 ESCAPE '\\') \
+             AND (?3 IS NULL OR created_at <= ?3)",
+            params![path, prefix, not_after],
+        )?;
+        Ok(hashes)
+    })
+    .await
+}
+
 /// Hashes still referenced by at least one version row.
 pub async fn referenced_hashes(pool: &Pool) -> Result<Vec<String>, AppError> {
     db::interact(pool, |conn| {

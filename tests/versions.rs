@@ -188,3 +188,22 @@ async fn restore_rejects_currently_blocked_extension() {
     assert_eq!(resp.status(), 400);
     assert!(!app.root_dir.path().join("evil.php").exists());
 }
+
+#[tokio::test]
+async fn permanent_delete_removes_version_history() {
+    let app = TestApp::spawn().await;
+    let token = app.create_admin().await;
+    save(&app, &token, "gone.txt", "one").await;
+    save(&app, &token, "gone.txt", "two").await;
+    assert_eq!(list_versions(&app, &token, "gone.txt").await.len(), 1);
+
+    let resp = app
+        .client
+        .delete(app.url("/api/fs/gone.txt?permanent=true"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(list_versions(&app, &token, "gone.txt").await.is_empty());
+}

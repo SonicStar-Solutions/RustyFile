@@ -15,6 +15,11 @@ use crate::error::AppError;
 const CLEANUP_INTERVAL_SECS: u64 = 24 * 60 * 60;
 const COPY_BUF_BYTES: usize = 64 * 1024;
 
+/// Serializes version-row insertion and blob cleanup so a concurrent prune or
+/// purge cannot delete a content-addressed blob a snapshot is about to record.
+static BLOB_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 pub fn versions_dir(data_dir: &str) -> PathBuf {
     Path::new(data_dir).join("versions")
 }
@@ -55,6 +60,7 @@ pub async fn snapshot(
         }
     };
 
+    let _guard = BLOB_LOCK.lock().await;
     if version_repo::latest_hash(pool, rel_path).await?.as_deref() == Some(hash.as_str())
         || new_content_hash == Some(hash.as_str())
     {
@@ -73,6 +79,45 @@ pub async fn snapshot(
 
     version_repo::insert(pool, rel_path, &hash, size as i64).await?;
     Ok(())
+}
+
+/// Deletes version rows for a path tree and removes now-unreferenced blobs
+/// while holding the same lock as snapshot/prune.
+pub(crate) async fn purge_path_versions(
+    pool: &Pool,
+    data_dir: &str,
+    path: &str,
+    not_after: Option<i64>,
+) -> Result<(), AppError> {
+    let _guard = BLOB_LOCK.lock().await;
+    let hashes = version_repo::delete_for_path_tree(pool, path, not_after).await?;
+    remove_unreferenced_blobs(pool, data_dir, hashes).await?;
+    Ok(())
+}
+
+async fn remove_unreferenced_blobs(
+    pool: &Pool,
+    data_dir: &str,
+    hashes: Vec<String>,
+) -> Result<usize, AppError> {
+    if hashes.is_empty() {
+        return Ok(0);
+    }
+    let referenced: std::collections::HashSet<String> = version_repo::referenced_hashes(pool)
+        .await?
+        .into_iter()
+        .collect();
+    let dir = versions_dir(data_dir);
+    let mut removed_blobs = 0;
+    for hash in hashes {
+        if referenced.contains(&hash) {
+            continue;
+        }
+        if tokio::fs::remove_file(dir.join(&hash)).await.is_ok() {
+            removed_blobs += 1;
+        }
+    }
+    Ok(removed_blobs)
 }
 
 /// Restores version `id` over its path. The current content is snapshotted
@@ -140,6 +185,7 @@ pub async fn prune(
     max_per_file: u32,
     retention_days: u64,
 ) -> Result<usize, AppError> {
+    let _guard = BLOB_LOCK.lock().await;
     let mut removed_hashes = Vec::new();
 
     if retention_days > 0 {
@@ -154,23 +200,7 @@ pub async fn prune(
         }
     }
 
-    let referenced: std::collections::HashSet<String> = version_repo::referenced_hashes(pool)
-        .await?
-        .into_iter()
-        .collect();
-
-    let mut removed_blobs = 0;
-    for hash in removed_hashes {
-        if referenced.contains(&hash) {
-            continue;
-        }
-        let blob = versions_dir(data_dir).join(&hash);
-        if tokio::fs::remove_file(&blob).await.is_ok() {
-            removed_blobs += 1;
-        }
-    }
-
-    Ok(removed_blobs)
+    remove_unreferenced_blobs(pool, data_dir, removed_hashes).await
 }
 
 /// Spawns the daily retention task.

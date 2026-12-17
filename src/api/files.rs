@@ -567,6 +567,16 @@ pub(crate) async fn remove(
     let permanent = query.permanent.unwrap_or(false);
     let message = if permanent {
         file_ops::delete(&state.canonical_root, &resolved).await?;
+        if let Err(e) = crate::services::versions::purge_path_versions(
+            &state.db,
+            &state.config.data_dir,
+            &rel_path,
+            None,
+        )
+        .await
+        {
+            tracing::warn!(path = %rel_path, "Failed to purge versions after permanent delete: {e}");
+        }
         format!("Deleted: {user_path}")
     } else {
         crate::services::trash::move_to_trash(
