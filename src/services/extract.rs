@@ -116,6 +116,7 @@ fn extract_pdf(path: &Path) -> Option<String> {
 }
 
 fn extract_ooxml(path: &Path, extension: &str) -> Option<String> {
+    crate::services::archive::preflight_zip(path).ok()?;
     let file = std::fs::File::open(path).ok()?;
     let mut archive = zip::ZipArchive::new(file).ok()?;
     let mut text = String::new();

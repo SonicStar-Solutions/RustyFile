@@ -308,7 +308,7 @@ pub(crate) fn extract_archive(
     blocked_extensions: &HashSet<String>,
 ) -> Result<ExtractReport, AppError> {
     let dest_preexisted = dest.symlink_metadata().is_ok();
-    std::fs::create_dir_all(dest).map_err(AppError::Io)?;
+    create_private_dir(dest).map_err(AppError::Io)?;
 
     let staging = dest.join(format!(
         ".rustyfile_extract_{}",
@@ -436,11 +436,109 @@ fn write_staged_file<R: Read>(
     budget.copy_entry(reader, &mut out)
 }
 
+const MAX_CD_EXTRA_BYTES: usize = 4096;
+const MAX_ZIP64_EXTRA_RECORDS: usize = 8;
+
+/// Validates the end-of-central-directory record and walks the central
+/// directory once, rejecting malformed/duplicate-EOCD layouts and excessive
+/// ZIP64 extra-field records before the zip crate's parser can do quadratic
+/// rescans.
+pub(crate) fn preflight_zip(path: &Path) -> Result<(), AppError> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = File::open(path).map_err(AppError::Io)?;
+    let len = file.metadata().map_err(AppError::Io)?.len();
+    if len < 22 {
+        return Err(AppError::BadRequest("Invalid zip archive".into()));
+    }
+    let tail_len = len.min(22 + 65_535);
+    file.seek(SeekFrom::Start(len - tail_len))
+        .map_err(AppError::Io)?;
+    let mut tail = vec![0u8; tail_len as usize];
+    file.read_exact(&mut tail).map_err(AppError::Io)?;
+    let eocd_pos = (0..tail.len().saturating_sub(3))
+        .rev()
+        .find(|&i| tail[i..i + 4] == *b"PK\x05\x06")
+        .ok_or_else(|| AppError::BadRequest("Invalid zip archive".into()))?;
+    if eocd_pos + 22 > tail.len() {
+        return Err(AppError::BadRequest("Invalid zip archive".into()));
+    }
+    let eocd_abs = len - tail_len + eocd_pos as u64;
+    if tail[..eocd_pos]
+        .windows(4)
+        .any(|w| w == b"PK\x05\x06")
+    {
+        return Err(AppError::BadRequest(
+            "Archive contains ambiguous EOCD records".into(),
+        ));
+    }
+    let entry_count = u16::from_le_bytes([tail[eocd_pos + 10], tail[eocd_pos + 11]]) as usize;
+    let cd_size = u32::from_le_bytes([
+        tail[eocd_pos + 12],
+        tail[eocd_pos + 13],
+        tail[eocd_pos + 14],
+        tail[eocd_pos + 15],
+    ]) as u64;
+    if entry_count >= 0xFFFF || cd_size == u32::MAX as u64 {
+        return Err(AppError::BadRequest("ZIP64 archives are not supported".into()));
+    }
+    if entry_count > MAX_EXTRACT_ENTRIES {
+        return Err(entry_count_error());
+    }
+    if cd_size > len || (cd_size == 0 && entry_count > 0) {
+        return Err(AppError::BadRequest("Invalid central directory".into()));
+    }
+    let cd_start = eocd_abs
+        .checked_sub(cd_size)
+        .ok_or_else(|| AppError::BadRequest("Invalid central directory".into()))?;
+    file.seek(SeekFrom::Start(cd_start))
+        .map_err(AppError::Io)?;
+    let mut cd = vec![0u8; cd_size as usize];
+    file.read_exact(&mut cd).map_err(AppError::Io)?;
+    let mut pos = 0usize;
+    for _ in 0..entry_count {
+        if pos + 46 > cd.len() || cd[pos..pos + 4] != *b"PK\x01\x02" {
+            return Err(AppError::BadRequest("Malformed central directory".into()));
+        }
+        let name_len = u16::from_le_bytes([cd[pos + 28], cd[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([cd[pos + 30], cd[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([cd[pos + 32], cd[pos + 33]]) as usize;
+        if extra_len > MAX_CD_EXTRA_BYTES {
+            return Err(AppError::BadRequest("Excessive ZIP extra field".into()));
+        }
+        let extra_start = pos + 46 + name_len;
+        let extra_end = extra_start + extra_len;
+        let next = extra_end + comment_len;
+        if extra_end > cd.len() || next > cd.len() {
+            return Err(AppError::BadRequest("Malformed central directory".into()));
+        }
+        let mut p = extra_start;
+        let mut zip64_count = 0usize;
+        while p + 4 <= extra_end {
+            let id = u16::from_le_bytes([cd[p], cd[p + 1]]);
+            let sz = u16::from_le_bytes([cd[p + 2], cd[p + 3]]) as usize;
+            p += 4;
+            if p + sz > extra_end {
+                return Err(AppError::BadRequest("Malformed ZIP extra field".into()));
+            }
+            if id == 0x0001 {
+                zip64_count += 1;
+            }
+            p += sz;
+        }
+        if zip64_count > MAX_ZIP64_EXTRA_RECORDS {
+            return Err(AppError::BadRequest("Excessive ZIP64 extra fields".into()));
+        }
+        pos = next;
+    }
+    Ok(())
+}
+
 fn extract_zip_into(
     archive_path: &Path,
     staging: &Path,
     blocked_extensions: &HashSet<String>,
 ) -> Result<usize, AppError> {
+    preflight_zip(archive_path)?;
     let file = File::open(archive_path).map_err(AppError::Io)?;
     let mut archive = ZipArchive::new(BufReader::new(file))?;
 
@@ -526,23 +624,29 @@ fn extract_tar_gz_into(
 
 /// Deduplicates top-level entry names: a second `report.txt` becomes
 /// `report (1).txt` rather than failing the whole archive.
-pub(crate) fn dedupe_entry_name(name: &str, used: &mut HashSet<String>) -> String {
+pub(crate) fn dedupe_entry_name(
+    name: &str,
+    used: &mut HashSet<String>,
+    next_suffix: &mut std::collections::HashMap<(String, String), u32>,
+) -> String {
     if used.insert(name.to_string()) {
         return name.to_string();
     }
 
     let (stem, ext) = match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
-        _ => (name, String::new()),
+        Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
+        _ => (name.to_string(), String::new()),
     };
-
-    for n in 1.. {
+    let key = (stem.clone(), ext.clone());
+    let mut n = *next_suffix.get(&key).unwrap_or(&1);
+    loop {
         let candidate = format!("{stem} ({n}){ext}");
+        n += 1;
         if used.insert(candidate.clone()) {
+            next_suffix.insert(key, n);
             return candidate;
         }
     }
-    unreachable!("dedupe counter exhausted")
 }
 
 #[cfg(test)]
@@ -633,10 +737,22 @@ mod tests {
     #[test]
     fn dedupe_names() {
         let mut used = HashSet::new();
-        assert_eq!(dedupe_entry_name("a.txt", &mut used), "a.txt");
-        assert_eq!(dedupe_entry_name("a.txt", &mut used), "a (1).txt");
-        assert_eq!(dedupe_entry_name("a.txt", &mut used), "a (2).txt");
-        assert_eq!(dedupe_entry_name("dir", &mut used), "dir");
-        assert_eq!(dedupe_entry_name("dir", &mut used), "dir (1)");
+        let mut next = std::collections::HashMap::new();
+        assert_eq!(dedupe_entry_name("a.txt", &mut used, &mut next), "a.txt");
+        assert_eq!(dedupe_entry_name("a.txt", &mut used, &mut next), "a (1).txt");
+        assert_eq!(dedupe_entry_name("a.txt", &mut used, &mut next), "a (2).txt");
+        assert_eq!(dedupe_entry_name("dir", &mut used, &mut next), "dir");
+        assert_eq!(dedupe_entry_name("dir", &mut used, &mut next), "dir (1)");
+    }
+
+    #[test]
+    fn dedupe_many_duplicates_is_linear() {
+        let mut used = HashSet::new();
+        let mut next = std::collections::HashMap::new();
+        let start = std::time::Instant::now();
+        for _ in 0..10_000 {
+            let _ = dedupe_entry_name("same.txt", &mut used, &mut next);
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
 }

@@ -132,6 +132,8 @@ pub(crate) async fn stream_zip_response(
 
     let mut sources = Vec::with_capacity(user_paths.len());
     let mut used_names: HashSet<String> = HashSet::new();
+    let mut next_suffix: std::collections::HashMap<(String, String), u32> =
+        std::collections::HashMap::new();
 
     for user_path in &user_paths {
         // Every path goes through the same jail as all other file access.
@@ -148,7 +150,7 @@ pub(crate) async fn stream_zip_response(
 
         sources.push(ZipSource {
             abs_path: resolved,
-            entry_name: dedupe_entry_name(&base_name, &mut used_names),
+            entry_name: dedupe_entry_name(&base_name, &mut used_names, &mut next_suffix),
         });
     }
 
