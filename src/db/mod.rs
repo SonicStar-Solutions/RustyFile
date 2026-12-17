@@ -75,7 +75,14 @@ where
     T: Send + 'static,
 {
     let conn = pool.get().await?;
-    Ok(conn.interact(f).await??)
+    Ok(conn
+        .interact(move |conn| {
+            // Apply on every pooled connection, not only the migration one, so
+            // concurrent watcher/index writes wait instead of returning BUSY.
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            f(conn)
+        })
+        .await??)
 }
 
 pub async fn run_migrations(pool: &Pool) -> anyhow::Result<()> {
