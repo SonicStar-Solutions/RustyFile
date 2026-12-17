@@ -93,3 +93,85 @@ async fn tus_chunk_checksum_is_verified() {
         String::from_utf8_lossy(&saved)
     );
 }
+
+async fn create_tus(app: &TestApp, token: &str, filename: &str, content: &[u8]) -> String {
+    let resp = app
+        .client
+        .post(app.url("/api/tus"))
+        .bearer_auth(token)
+        .header("Upload-Length", content.len().to_string())
+        .header("Upload-Metadata", format!("filename {}", b64(filename.as_bytes())))
+        .header("Tus-Resumable", "1.0.0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    resp.headers().get("location").unwrap().to_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn tus_rejects_blocked_extension_at_completion() {
+    let app = TestApp::spawn().await;
+    let token = app.create_admin().await;
+    let content = b"payload";
+    let location = create_tus(&app, &token, "ok.txt", content).await;
+    let upload_id = location.rsplit('/').next().unwrap().to_string();
+    let conn = app.db.get().await.unwrap();
+    conn.interact(move |c| {
+        c.execute(
+            "UPDATE uploads SET filename = 'evil.php' WHERE id = ?1",
+            rusqlite::params![upload_id],
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let resp = app
+        .client
+        .patch(app.url(&location))
+        .bearer_auth(&token)
+        .header("Upload-Offset", "0")
+        .header("Content-Type", "application/offset+octet-stream")
+        .body(content.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_client_error());
+    assert!(!app.root_dir.path().join("evil.php").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tus_does_not_snapshot_through_symlink() {
+    let app = TestApp::spawn().await;
+    let token = app.create_admin().await;
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(outside.path(), b"host secret").unwrap();
+    std::os::unix::fs::symlink(outside.path(), app.root_dir.path().join("link.txt")).unwrap();
+    let content = b"replacement";
+    let location = create_tus(&app, &token, "link.txt", content).await;
+    let resp = app
+        .client
+        .patch(app.url(&location))
+        .bearer_auth(&token)
+        .header("Upload-Offset", "0")
+        .header("Content-Type", "application/offset+octet-stream")
+        .body(content.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    let conn = app.db.get().await.unwrap();
+    let count: i64 = conn
+        .interact(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM file_versions WHERE path = 'link.txt'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(count, 0);
+}

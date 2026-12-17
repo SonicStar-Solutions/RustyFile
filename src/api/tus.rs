@@ -376,6 +376,17 @@ pub(crate) async fn append_chunk(
     let cache_dir = state.config.cache_dir.clone();
     let tmp = temp_path(&cache_dir, &upload_id);
 
+    if total_bytes > state.config.max_upload_bytes as i64 {
+        discard_failed_upload(&state, &upload_id, &tmp).await;
+        return Err(AppError::BadRequest(
+            "Upload exceeds current maximum size".into(),
+        ));
+    }
+    if let Err(err) = file_ops::check_blocked_extension(&filename, &state.blocked_extensions) {
+        discard_failed_upload(&state, &upload_id, &tmp).await;
+        return Err(err);
+    }
+
     // Stream the chunk to disk instead of buffering it in RAM. On any failure
     // (body error, IO error, or the chunk overflowing the declared
     // Upload-Length) truncate back to the recorded offset so the temp file
@@ -475,20 +486,25 @@ pub(crate) async fn append_chunk(
         } else {
             file_ops::safe_resolve(&state.canonical_root, &destination)?
         };
-
-        let final_path = dest_dir.join(&filename);
-
-        if !final_path.starts_with(&*state.canonical_root) {
-            let _ = tokio::fs::remove_file(&tmp).await;
+        let canonical_dest = if tokio::fs::symlink_metadata(&dest_dir).await.is_ok() {
+            dest_dir.canonicalize().map_err(AppError::Io)?
+        } else {
+            dest_dir.clone()
+        };
+        if !canonical_dest.starts_with(&*state.canonical_root) {
+            discard_failed_upload(&state, &upload_id, &tmp).await;
             return Err(AppError::Forbidden(
                 "Upload destination escapes root directory".into(),
             ));
         }
+        file_ops::create_private_dir_all(&canonical_dest).await?;
 
-        if let Some(parent) = final_path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(AppError::Io)?;
+        let final_path = canonical_dest.join(&filename);
+        if let Ok(meta) = tokio::fs::symlink_metadata(&final_path).await {
+            if meta.file_type().is_symlink() {
+                discard_failed_upload(&state, &upload_id, &tmp).await;
+                return Err(AppError::Forbidden("Upload target is a symlink".into()));
+            }
         }
 
         let version_rel = final_path
@@ -549,6 +565,17 @@ pub(crate) async fn append_chunk(
     );
 
     Ok((StatusCode::NO_CONTENT, resp_headers).into_response())
+}
+
+async fn discard_failed_upload(state: &AppState, upload_id: &str, tmp: &std::path::Path) {
+    let uid = upload_id.to_string();
+    let _ = crate::db::interact(&state.db, move |conn| {
+        conn.execute("DELETE FROM uploads WHERE id = ?1", params![uid])?;
+        Ok(())
+    })
+    .await;
+    let _ = tokio::fs::remove_file(tmp).await;
+    UPLOAD_LOCKS.remove(upload_id);
 }
 
 #[utoipa::path(

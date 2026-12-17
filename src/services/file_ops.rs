@@ -336,6 +336,16 @@ pub(crate) async fn write_file(file_path: &Path, content: &[u8]) -> Result<(), A
     Ok(())
 }
 
+pub(crate) async fn create_private_dir_all(path: &std::path::Path) -> Result<(), AppError> {
+    tokio::fs::create_dir_all(path).await.map_err(AppError::Io)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).await;
+    }
+    Ok(())
+}
+
 pub(crate) async fn create_directory(dir_path: &Path) -> Result<(), AppError> {
     // Single level only; parent must exist.
     tokio::fs::create_dir(dir_path)

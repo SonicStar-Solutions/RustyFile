@@ -29,8 +29,8 @@ pub async fn snapshot(
     rel_path: &str,
     new_content_hash: Option<&str>,
 ) -> Result<(), AppError> {
-    match tokio::fs::metadata(resolved).await {
-        Ok(metadata) if metadata.is_file() => metadata,
+    match tokio::fs::symlink_metadata(resolved).await {
+        Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_file() => metadata,
         _ => return Ok(()),
     };
 
