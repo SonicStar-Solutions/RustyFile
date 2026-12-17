@@ -61,6 +61,9 @@ const FULL_REINDEX_INTERVAL_SECS: u64 = 6 * 60 * 60;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if let Some(code) = rustyfile::services::extract::maybe_run_pdf_worker() {
+        std::process::exit(code);
+    }
     let config = AppConfig::load()?;
     init_logging(&config);
 
